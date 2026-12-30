@@ -2,283 +2,210 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Skissa — local in-browser PNG, APNG, and animated GIF compression powered by WebAssembly. Zero uploads, exact before/after inspection.">
-  <title>Skissa — Local PNG, APNG &amp; GIF Compressor</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23161614'/%3E%3Cpath d='M7 10h6v12H7M25 10h-6v12h6M14.5 13h3v6h-3z' fill='none' stroke='%23f4f3ef' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Crect x='14.5' y='13' width='3' height='6' rx='1' fill='%2323a36d'/%3E%3C/svg%3E">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#e8dfff">
+  <meta name="description" content="Compress PNG, 16-bit PNG, APNG and animated GIF files, compare results and convert formats right in your browser. No uploads.">
+  <title>Skissa — Local PNG, APNG &amp; GIF compressor</title>
+  <link rel="icon" href="./mark.svg">
+  <link rel="preload" as="font" href="./fonts/lilita-one-400-latin.woff2" type="font/woff2" crossorigin>
+  <link rel="preload" as="font" href="./fonts/figtree-latin.woff2" type="font/woff2" crossorigin>
+  <script>
+    const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+    let theme;
+    try { theme = localStorage.getItem('skissa-theme'); } catch {}
+    function applyTheme() {
+      const dark = theme ? theme === 'dark' : darkQuery.matches;
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      document.querySelector('meta[name=theme-color]').content = dark ? '#211737' : '#e8dfff';
+    }
+    applyTheme();
+    darkQuery.addEventListener('change', applyTheme);
+  </script>
   <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <div class="app-shell" id="app">
-    <header class="topbar" role="banner">
-      <div class="topbar-brand">
-        <a class="brand-mark" href="./" aria-label="Skissa home">
-          <svg class="brand-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M4.5 6.5h4.2v11H4.5M19.5 6.5h-4.2v11h4.2" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
-            <rect x="10.25" y="8.5" width="3.5" height="7" rx="1" fill="var(--accent)"/>
-          </svg>
-          <span class="brand-name">Skissa</span>
-        </a>
-        <div class="engine-status" id="engineStatus" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span class="status-text">Loading WASM</span>
-        </div>
-      </div>
-
-      <div class="topbar-controls" role="group" aria-label="Compression settings">
-        <div class="control-group">
-          <span class="control-label" id="modeLabel">Mode</span>
-          <div class="segmented" data-segmented="mode" role="radiogroup" aria-labelledby="modeLabel">
-            <div class="segmented-track">
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="0">Lossless</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="true" data-value="1">UI Smart</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="2">Lossy</button>
-            </div>
-            <div class="segmented-active-copy" aria-hidden="true">
-              <span class="seg-copy">Lossless</span>
-              <span class="seg-copy">UI Smart</span>
-              <span class="seg-copy">Lossy</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="control-group">
-          <span class="control-label" id="effortLabel">Effort</span>
-          <div class="segmented" data-segmented="effort" role="radiogroup" aria-labelledby="effortLabel">
-            <div class="segmented-track">
-              <button type="button" class="seg-btn" role="radio" aria-checked="true" data-value="0">Fast</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="1">Balanced</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="2">Max</button>
-            </div>
-            <div class="segmented-active-copy" aria-hidden="true">
-              <span class="seg-copy">Fast</span>
-              <span class="seg-copy">Balanced</span>
-              <span class="seg-copy">Max</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="control-group">
-          <span class="control-label" id="formatLabel">Output</span>
-          <div class="segmented" data-segmented="outFmt" role="radiogroup" aria-labelledby="formatLabel">
-            <div class="segmented-track">
-              <button type="button" class="seg-btn" role="radio" aria-checked="true" data-value="0">Same</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="1">PNG/APNG</button>
-              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="2">GIF</button>
-            </div>
-            <div class="segmented-active-copy" aria-hidden="true">
-              <span class="seg-copy">Same</span>
-              <span class="seg-copy">PNG/APNG</span>
-              <span class="seg-copy">GIF</span>
-            </div>
-          </div>
-        </div>
-
-        <label class="toggle-chip" title="Preserve ICC, sRGB, gAMA, and cHRM color chunks">
-          <input type="checkbox" id="keepColorToggle" checked>
-          <span class="toggle-box" aria-hidden="true">
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-              <path d="M2.5 6.3L4.9 8.7L9.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </span>
-          <span>Color profile</span>
-        </label>
-
-        <button type="button" class="icon-btn" id="themeBtn" aria-label="Toggle color theme" title="Toggle light/dark theme">
-          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.6"/>
-            <path d="M12 2.5v2.2M12 19.3v2.2M4.7 4.7l1.6 1.6M17.7 17.7l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.7 19.3l1.6-1.6M17.7 6.3l1.6-1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-          </svg>
-          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M20.2 14.3A8.2 8.2 0 0 1 9.7 3.8a8.2 8.2 0 1 0 10.5 10.5Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-      </div>
-    </header>
-
-    <main class="workbench" id="workbench">
-      <!-- Left: Interactive Drop & Split-Wipe Loupe Stage -->
-      <section class="stage-pane" aria-label="Image drop and visual comparison inspector">
-        <!-- Empty state drop surface -->
-        <div class="drop-empty" id="dropEmpty">
-          <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Drop PNG, APNG, or GIF files here or click to choose files">
-            <h1 class="drop-title">
-              <svg class="drop-title-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M12 16V6m0 0l-4 4m4-4l4 4M4 18h16" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-              <span>Drop PNG, APNG, or GIF files</span>
-            </h1>
-            <p class="drop-subtitle">
-              Runs locally in WebAssembly on a parallel worker pool — zero bytes leave your browser.
-              Paste from clipboard with <kbd>Ctrl</kbd>/<kbd>⌘</kbd><kbd>V</kbd>.
-            </p>
-            <div class="drop-actions">
-              <button type="button" class="btn btn-primary" id="chooseFilesBtn">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                </svg>
-                Choose files
-              </button>
-            </div>
-            <div class="sample-bar" aria-label="Try a bundled sample image">
-              <span class="sample-bar-label">Try a real sample</span>
-              <div class="sample-chips">
-                <button type="button" class="sample-chip" data-sample="./samples/ui-menus-dark.png" data-name="ui-menus-dark.png">
-                  <span class="chip-fmt">PNG</span>
-                  <span>Retina UI · 106 KB</span>
-                </button>
-                <button type="button" class="sample-chip" data-sample="./samples/anim-patches.apng" data-name="anim-patches.apng">
-                  <span class="chip-fmt">APNG</span>
-                  <span>Animated · 31 KB</span>
-                </button>
-                <button type="button" class="sample-chip" data-sample="./samples/pixel-font.gif" data-name="pixel-font.gif">
-                  <span class="chip-fmt">GIF</span>
-                  <span>16-frame Sprite · 180 KB</span>
-                </button>
-              </div>
-            </div>
-          </div>
-          <div class="engine-footnotes">
-            <span>Same-format output never grows past input</span>
-            <span class="sep" aria-hidden="true">·</span>
-            <span>UI Smart pins flat colors &amp; checks 8×8 Oklab patches</span>
-            <span class="sep" aria-hidden="true">·</span>
-            <span>267 KB gz Blood WASM</span>
-          </div>
-        </div>
-
-        <!-- Active split-wipe visual inspector -->
-        <div class="inspector" id="inspector" hidden>
-          <div class="inspector-bar">
-            <div class="inspector-file">
-              <span class="inspector-name" id="inspName">image.png</span>
-              <span class="inspector-meta mono" id="inspMeta">0 × 0</span>
-            </div>
-            <div class="inspector-tools">
-              <div class="tool-pills" role="group" aria-label="Canvas backdrop">
-                <button type="button" class="pill-btn is-active" data-backdrop="checker" title="Transparency checkerboard">Checker</button>
-                <button type="button" class="pill-btn" data-backdrop="light" title="Light studio surface">Light</button>
-                <button type="button" class="pill-btn" data-backdrop="dark" title="Dark studio surface">Dark</button>
-              </div>
-              <div class="tool-pills" role="group" aria-label="Zoom level">
-                <button type="button" class="pill-btn is-active" data-zoom="fit">Fit</button>
-                <button type="button" class="pill-btn" data-zoom="1">100%</button>
-                <button type="button" class="pill-btn" data-zoom="2">200%</button>
-              </div>
-              <button type="button" class="btn btn-subtle btn-sm" id="addMoreBtn">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                </svg>
-                Add
-              </button>
-            </div>
-          </div>
-
-          <div class="loupe-viewport backdrop-checker" id="loupeViewport">
-            <div class="loupe-frame" id="loupeFrame">
-              <img class="loupe-img loupe-orig" id="loupeOrig" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Original image">
-              <img class="loupe-img loupe-opt" id="loupeOpt" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Optimized image">
-              <div class="loupe-divider" id="loupeDivider" role="slider" tabindex="0" aria-label="Compare original and optimized" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
-                <div class="loupe-handle" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-                    <path d="M8.5 7L3.5 12l5 5M15.5 7l5 5-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                </div>
-              </div>
-            </div>
-
-            <div class="loupe-badge loupe-badge-left" id="badgeOrig">
-              <span class="badge-tag">Original</span>
-              <span class="badge-size mono" id="badgeOrigSize">—</span>
-            </div>
-            <div class="loupe-badge loupe-badge-right" id="badgeOpt">
-              <span class="badge-tag" id="badgeOptTag">Optimized</span>
-              <span class="badge-size mono" id="badgeOptSize">—</span>
-            </div>
-
-            <div class="loupe-working" id="loupeWorking" hidden>
-              <svg class="spin-arc" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.25" stroke-width="2"/>
-                <path d="M14 8a6 6 0 0 0-6-6" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/>
-              </svg>
-              <span id="loupeWorkingLabel">Compressing in WebAssembly…</span>
-            </div>
-          </div>
-
-          <div class="inspector-footer">
-            <span class="inspector-hint">Drag divider or use <kbd>←</kbd><kbd>→</kbd> to inspect pixels</span>
-            <div class="inspector-actions">
-              <span class="inspector-delta mono" id="inspDelta"></span>
-              <button type="button" class="btn btn-primary btn-sm" id="inspDownloadBtn" disabled>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                Download
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Right: Batch Compression Ledger -->
-      <aside class="ledger-pane" aria-label="Compression queue and byte ledger">
-        <div class="ledger-header">
-          <div class="ledger-summary">
-            <span class="ledger-heading">Batch ledger</span>
-            <span class="ledger-count mono" id="ledgerCount">0 files</span>
-          </div>
-          <div class="ledger-totals" id="ledgerTotals">
-            <span class="totals-bytes mono" id="totalsBytes">Drop files to begin</span>
-            <span class="totals-pct mono" id="totalsPct"></span>
-          </div>
-        </div>
-
-        <div class="ledger-toolbar">
-          <button type="button" class="btn btn-primary btn-sm" id="downloadAllBtn" disabled>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            Download ZIP
-          </button>
-          <button type="button" class="btn btn-subtle btn-sm" id="rerunAllBtn" disabled title="Re-compress all files with current settings">
-            Re-run
-          </button>
-          <button type="button" class="btn btn-subtle btn-sm" id="clearAllBtn" disabled>
-            Clear
-          </button>
-        </div>
-
-        <div class="ledger-list" id="ledgerList" role="listbox" aria-label="Queued images">
-          <div class="ledger-empty" id="ledgerEmpty">
-            <p>Each file runs on its own Web Worker so batch jobs finish in parallel without blocking inspection.</p>
-            <ul class="ledger-caps">
-              <li><strong>PNG &amp; 16-bit PNG</strong> — 11 filters, spatial palette TSP, Zopfli-grade optimal DEFLATE</li>
-              <li><strong>UI Smart Auto-Index</strong> — flat-color pinning + 8×8 Oklab local error gate</li>
-              <li><strong>APNG &amp; GIF</strong> — frame dedup, lookahead disposal, wildcard-pixel LZW, GIF ↔ APNG</li>
-            </ul>
-          </div>
-        </div>
-      </aside>
-    </main>
-
-    <!-- Full-window drag overlay -->
-    <div class="drag-overlay" id="dragOverlay" aria-hidden="true">
-      <div class="drag-overlay-inner">
-        <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
-          <path d="M12 16V6m0 0l-4 4m4-4l4 4M4 18h16" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="again" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 1 1 1 7M4 4v6h6"/></symbol>
+    <symbol id="star" viewBox="0 0 40 40"><path d="M20 0C23 14 26 17 40 20 26 23 23 26 20 40 17 26 14 23 0 20 14 17 17 14 20 0Z"/></symbol>
+  </svg>
+  <header>
+    <h1><img src="./mark.svg" alt="" width="54" height="49">Skissa</h1>
+    <span class="privacy"><svg class="icon" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5z"/><path d="m8.5 11 2.5 2.5 4.5-5"/></svg>100% local<span> • No uploads</span></span>
+    <button id="helpBtn" class="round" aria-label="How Skissa works" title="How Skissa works" popovertarget="help">
+      <svg class="icon" viewBox="0 0 24 24"><path d="M7 8a5 5 0 1 1 8 4c-2 1.4-3 1.7-3 4m0 4h.02"/></svg>
+    </button>
+    <button id="themeBtn" class="round" aria-label="Toggle dark theme" title="Toggle light or dark theme">
+      <svg class="icon moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></svg>
+      <svg class="icon sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
+  </header>
+  <aside id="help" popover>
+    <button class="plain round" aria-label="Close help" popovertarget="help" popovertargetaction="hide"><svg class="icon"><use href="#close"/></svg></button>
+    <h2>How Skissa works</h2>
+    <p>Drop files or folders, paste an image, or pick a sample. Skissa compresses everything in your browser. Your images never leave your device.</p>
+    <p>Changing a setting squeezes the whole queue again from the originals. Keep the same format and your files won’t get bigger. You can also convert between GIF and APNG without losing pixels when the target format supports them.</p>
+    <p>Drag the divider or use the arrow keys to compare. Hold Space to see the original. When zoomed in, drag the image to pan.</p>
+    <p>Skissa means “squeeze” in Veneto. It’s short for <b>S</b>quish <b>K</b>ilobytes <b>I</b>n <b>S</b>tills, <b>S</b>prites &amp; <b>A</b>nimations.</p>
+    <span id="engineStatus">Starting local engine…</span>
+  </aside>
+  <input id="fileInput" hidden type="file" accept=".png,.apng,.gif,image/png,image/apng,image/gif" multiple>
+  <main>
+    <section class="stage" aria-label="Image press">
+      <div id="dropZone">
+        <svg id="press" viewBox="0 0 400 225" aria-hidden="true" fill="#211637" stroke="#211637" stroke-width="4" stroke-linejoin="round" stroke-linecap="round">
+          <defs>
+            <pattern id="dots" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.3" stroke="none"/></pattern>
+            <g id="plate">
+              <rect x="82" width="236" height="31" rx="9" fill="#ff5384"/>
+              <path d="M85 22h230" stroke="#b81d61" stroke-width="7"/>
+              <path d="M96 7h30m9 0h4" stroke="#ffb9cf" stroke-width="5"/>
+              <path d="M164 2h13l-15 27h-13zm24 0h13l-15 27h-13zm24 0h13l-15 27h-13zm24 0h13l-15 27h-13z" stroke="none"/>
+              <rect x="82" width="236" height="31" rx="9" fill="none"/>
+              <circle cx="101" cy="16" r="3" stroke="none"/><circle cx="299" cy="16" r="3" stroke="none"/>
+            </g>
+          </defs>
+          <g id="sparks" stroke="none">
+            <use href="#star" x="22" y="43" width="43" height="43" fill="#ffdf45"/>
+            <use href="#star" x="339" y="138" width="47" height="47" fill="#fffdec"/>
+            <use href="#star" x="63" y="160" width="24" height="24" fill="#fffdec"/>
+            <use href="#star" x="307" y="9" width="22" height="22" fill="#fffdec"/>
+            <circle cx="30" cy="153" r="6" fill="#f983ca"/><circle cx="355" cy="59" r="6" fill="#d5ff60"/>
+            <path d="m123 22 7-12 13 7-7 12zM266 27l9-16 7 4-9 16z" fill="#ff98ba"/>
+            <path d="m96 107-26-8m26 24-37 5m246-23 27-9m-26 26 33 4" fill="none" stroke="#fffdec" stroke-width="6"/>
+          </g>
+          <ellipse cx="200" cy="204" rx="126" ry="11" fill="#321593" stroke="none"/>
+          <g transform="rotate(-4 200 112)">
+            <path fill="#a594ee" d="M116 181h168v18H116z"/>
+            <g class="squishy">
+              <rect x="109" y="55" width="182" height="120" rx="56" fill="#ffb420"/>
+              <rect x="111" y="57" width="178" height="105" rx="51" stroke="none" fill="#ffde36"/>
+              <path d="M129 145q30 32 141 0l-30 27h-80Z" fill="url(#dots)" opacity=".28" stroke="none"/>
+              <path d="M123 109q2-12 13-21" stroke="#fff8ad" stroke-width="7" fill="none"/>
+              <g fill="#ff8567" stroke="none"><ellipse cx="151" cy="130" rx="12" ry="7"/><ellipse cx="249" cy="130" rx="12" ry="7"/></g>
+              <g id="eyes" stroke="none">
+                <ellipse cx="168" cy="110" rx="11" ry="17"/><ellipse cx="232" cy="110" rx="11" ry="17"/>
+                <circle cx="171" cy="103" r="4" fill="white"/><circle cx="235" cy="103" r="4" fill="white"/>
+              </g>
+              <path id="wink" d="m157 98 21 11-21 7m86-18-21 11 21 7" fill="none" stroke-width="7"/>
+              <path d="M184 122q16 4 32 0c-2 27-30 27-32 0Z"/>
+              <path d="M190 134q7-7 20 0-10 12-20 0Z" fill="#ff7091" stroke="none"/>
+            </g>
+            <use href="#plate" y="157"/>
+            <g class="jaw">
+              <rect x="171" y="9" width="58" height="44" fill="#b9affd"/>
+              <path d="M187 12v30" stroke="#fff" stroke-width="10"/>
+              <rect x="162" y="4" width="76" height="12" rx="6" fill="#e6e2fc"/>
+              <rect x="156" y="32" width="88" height="19" rx="7" fill="#cfc3ff"/>
+              <use href="#plate" y="43"/>
+            </g>
+          </g>
         </svg>
-        <span>Release to compress locally</span>
+        <h2>Drop images here</h2>
+        <p>PNG, 16-bit PNG, APNG &amp; GIF</p>
+        <div class="pick">
+          <button id="chooseFilesBtn" class="button primary" aria-controls="fileInput">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg>Choose files
+          </button>
+          <span>or paste <kbd id="modifier">Ctrl</kbd><kbd>V</kbd></span>
+        </div>
       </div>
-    </div>
-
-    <!-- Subtle toast -->
-    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-
-    <input type="file" id="fileInput" accept="image/png,image/gif,.png,.apng,.gif" multiple hidden>
-  </div>
-
-  <script type="module" src="./app.js"></script>
+      <div id="inspector" hidden>
+        <div class="bar">
+          <div class="filename"><h2 id="filename"></h2><span id="metadata"></span></div>
+          <strong id="delta"></strong>
+          <button class="button primary" id="save" aria-label="Download selected image"><svg class="icon"><use href="#down"/></svg><span>Download</span></button>
+        </div>
+        <div id="canvas" class="checker">
+          <div id="original"></div><div id="result"></div>
+          <div id="divider" tabindex="0" role="slider" aria-label="Original visible" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+            <svg class="icon" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5"/></svg>
+          </div>
+          <span id="before"></span><span id="after"></span>
+          <div id="working" hidden><strong id="workingText"></strong><span id="runtime"></span></div>
+        </div>
+        <div class="tools">
+          <div role="group" aria-label="Zoom level" class="zoom">
+            <button data-zoom="fit" aria-pressed="true">Fit</button><button data-zoom="1" aria-pressed="false">100%</button><button data-zoom="2" aria-pressed="false">200%</button>
+          </div>
+          <button id="peek" title="Hold to see original (Space)" aria-label="Hold to see original" aria-keyshortcuts="Space">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M1.5 12q10.5-16 21 0-10.5 16-21 0Z"/><circle cx="12" cy="12" r="3"/></svg><span>Hold to peek</span>
+          </button>
+          <div class="swatches" role="group" aria-label="Canvas background">
+            <button data-backdrop="checker" title="Checker" aria-label="Checker" aria-pressed="true"></button>
+            <button data-backdrop="light" title="Light" aria-label="Light" aria-pressed="false"></button>
+            <button data-backdrop="dark" title="Dark" aria-label="Dark" aria-pressed="false"></button>
+            <button data-backdrop="vibrant" title="Vibrant" aria-label="Vibrant" aria-pressed="false"></button>
+          </div>
+        </div>
+      </div>
+    </section>
+    <form id="settings" aria-label="Compression settings">
+      <div class="settings-title">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+        <h2>Press settings</h2>
+        <button type="reset" class="plain round" title="Reset settings" aria-label="Reset settings"><svg class="icon"><use href="#again"/></svg></button>
+      </div>
+      <fieldset>
+        <legend>Mode</legend>
+        <div class="segments">
+          <label><input type="radio" name="autoIndex" value="0">Lossless</label>
+          <label><input type="radio" name="autoIndex" value="1" checked>UI Smart</label>
+          <label><input type="radio" name="autoIndex" value="2">Lossy</label>
+        </div>
+        <p id="modeHelp"></p>
+      </fieldset>
+      <fieldset>
+        <legend>Effort</legend>
+        <div class="segments">
+          <label><input type="radio" name="effort" value="0" checked>Fast</label>
+          <label><input type="radio" name="effort" value="1">Balanced</label>
+          <label><input type="radio" name="effort" value="2">Max</label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Output</legend>
+        <div class="segments">
+          <label><input type="radio" name="outFmt" value="0" checked>Same</label>
+          <label><input type="radio" name="outFmt" value="1">PNG/APNG</label>
+          <label><input type="radio" name="outFmt" value="2">GIF</label>
+        </div>
+      </fieldset>
+      <label class="profile" title="Preserve ICC, sRGB, gAMA and cHRM chunks in PNG files">Keep color profile<input id="keepColor" type="checkbox" checked role="switch"></label>
+    </form>
+    <section id="queue" hidden aria-label="Squeeze queue">
+      <div class="queue-head">
+        <h2>Queue <span id="count"></span></h2>
+        <button id="add"><svg class="icon"><use href="#plus"/></svg>Add files</button>
+        <span id="total" role="status"></span>
+        <button id="rerun" class="plain round" title="Squeeze again" aria-label="Squeeze again"><svg class="icon"><use href="#again"/></svg></button>
+        <button id="clear">Clear</button>
+        <button id="zip" class="button primary"><svg class="icon"><use href="#down"/></svg>Download ZIP</button>
+      </div>
+      <ul id="rows"></ul>
+    </section>
+    <section class="samples" aria-label="Sample images">
+      <h2>Try a sample<svg viewBox="0 0 58 34" class="icon"><path d="M3 6q18 33 50 6m-15-1 16-1-3 16"/></svg></h2>
+      <button><img src="./samples/ui-menus-dark.png" draggable="false" alt=""><span>Retina UI<small>PNG · 106 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
+      <button><img src="./samples/anim-patches.apng" draggable="false" alt=""><span>Motion<small>APNG · 30 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
+      <button><img src="./samples/pixel-font.gif" draggable="false" alt=""><span>Pixel font<small>GIF · 180 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
+    </section>
+  </main>
+  <footer><span>Skissa means “squeeze” in Veneto.</span><span>Powered by Blood WebAssembly</span></footer>
+  <template id="row">
+    <li>
+      <button class="select">
+        <span class="thumb"></span><span class="info"><b></b><small></small></span>
+        <span class="format"></span><span class="meter"><i></i></span><strong></strong>
+      </button>
+      <button class="plain round download" title="Download"><svg class="icon"><use href="#down"/></svg></button>
+      <button class="plain round remove" title="Remove"><svg class="icon"><use href="#close"/></svg></button>
+    </li>
+  </template>
+  <div id="drag" hidden>Release to squeeze!</div>
+  <div id="toast" role="status"></div>
 </body>
 </html>

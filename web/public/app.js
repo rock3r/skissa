@@ -1,811 +1,650 @@
 import { buildZip } from './zip.js';
 
-const WASM_URL = new URL('./skissa_png.wasm', import.meta.url).href;
-const WORKER_URL = new URL('./worker.js', import.meta.url).href;
-
-// App state
-const state = {
-  mode: 1,       // 0 = lossless, 1 = UI smart auto-index, 2 = lossy
-  effort: 0,     // 0 = fast, 1 = balanced, 2 = max
-  outFmt: 0,     // 0 = same, 1 = PNG/APNG, 2 = GIF
-  keepColor: 1,  // 1 = preserve color profile, 0 = strip
-  items: [],     // { id, name, origBytes, origUrl, optBytes, optUrl, optName, width, height, status, error, elapsedMs, gen, inputFmt, outFmtUsed }
-  selectedId: null,
-  splitPct: 50,
-  backdrop: 'checker',
-  zoom: 'fit',
-  nextItemId: 1,
-  nextJobId: 1,
-  settingsGen: 1,
-};
-
-// DOM refs
-const $ = (id) => document.getElementById(id);
-const engineStatus = $('engineStatus');
-const dropEmpty = $('dropEmpty');
-const dropZone = $('dropZone');
-const inspector = $('inspector');
-const fileInput = $('fileInput');
-const chooseFilesBtn = $('chooseFilesBtn');
-const addMoreBtn = $('addMoreBtn');
-const keepColorToggle = $('keepColorToggle');
-const themeBtn = $('themeBtn');
-const dragOverlay = $('dragOverlay');
-const toastEl = $('toast');
-
-const inspName = $('inspName');
-const inspMeta = $('inspMeta');
-const inspDelta = $('inspDelta');
-const inspDownloadBtn = $('inspDownloadBtn');
-const loupeViewport = $('loupeViewport');
-const loupeFrame = $('loupeFrame');
-const loupeOrig = $('loupeOrig');
-const loupeOpt = $('loupeOpt');
-const loupeDivider = $('loupeDivider');
-const loupeWorking = $('loupeWorking');
-const loupeWorkingLabel = $('loupeWorkingLabel');
-const badgeOrigSize = $('badgeOrigSize');
-const badgeOptSize = $('badgeOptSize');
-const badgeOptTag = $('badgeOptTag');
-
-const ledgerCount = $('ledgerCount');
-const totalsBytes = $('totalsBytes');
-const totalsPct = $('totalsPct');
-const ledgerList = $('ledgerList');
-const ledgerEmpty = $('ledgerEmpty');
-const downloadAllBtn = $('downloadAllBtn');
-const rerunAllBtn = $('rerunAllBtn');
-const clearAllBtn = $('clearAllBtn');
-
-// Utilities
-function fmtBytes(n) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function detectFormat(bytes) {
-  if (bytes.length >= 6 && bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70) return 'GIF';
-  if (bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71) {
-    // Scan briefly for acTL chunk to detect APNG
-    let pos = 8;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    while (pos + 12 <= bytes.length) {
-      const len = view.getUint32(pos, false);
-      const tag = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
-      if (tag === 'acTL') return 'APNG';
-      if (tag === 'IDAT' || tag === 'IEND') break;
-      pos += 12 + len;
-    }
-    return 'PNG';
-  }
-  return 'UNKNOWN';
-}
-
-function outputFileName(origName, outBytes) {
-  const fmt = detectFormat(outBytes);
-  const base = origName.replace(/\.(png|apng|gif)$/i, '');
-  if (fmt === 'GIF') return `${base}.gif`;
-  if (fmt === 'APNG' && /\.gif$/i.test(origName)) return `${base}.png`;
-  return `${base}.png`;
-}
-
-function mimeForBytes(bytes) {
-  return detectFormat(bytes) === 'GIF' ? 'image/gif' : 'image/png';
-}
-
-let toastTimer = null;
-function showToast(msg) {
-  toastEl.textContent = msg;
-  toastEl.classList.add('is-visible');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('is-visible'), 2400);
-}
-
-// =========================================================================
-// Web Worker Pool
-// =========================================================================
-const POOL_SIZE = Math.min(6, Math.max(2, navigator.hardwareConcurrency || 4));
+const $ = id => document.getElementById(id);
+const wasmUrl = new URL('./skissa_png.wasm', import.meta.url).href;
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const settings = $('settings');
+const canvas = $('canvas');
+const press = $('press');
+const items = new Set();
 const workers = [];
-const jobQueue = [];
-const inflightJobs = new Map(); // jobId -> { item, gen, worker }
-let readyWorkers = 0;
+const pending = [];
+let selected = null;
+let nextJob = 0;
+let session = 0;
+let loading = 0;
+let toastTimer;
 
-function initWorkerPool() {
-  for (let i = 0; i < POOL_SIZE; i++) {
-    const w = new Worker(WORKER_URL);
-    const slot = { worker: w, busy: false, ready: false };
-    w.onmessage = (ev) => {
-      const msg = ev.data;
-      if (msg.type === 'ready') {
-        slot.ready = true;
-        readyWorkers++;
-        if (readyWorkers === 1) {
-          engineStatus.dataset.state = 'ready';
-          engineStatus.querySelector('.status-text').textContent = `WASM ready · ${POOL_SIZE} workers`;
-        }
-        pumpQueue();
-        return;
-      }
-      if (msg.type === 'init-error') {
-        engineStatus.dataset.state = 'error';
-        engineStatus.querySelector('.status-text').textContent = 'WASM failed';
-        showToast(msg.error);
-        return;
-      }
-      const meta = inflightJobs.get(msg.jobId);
-      inflightJobs.delete(msg.jobId);
-      slot.busy = false;
-      if (meta) handleJobDone(meta, msg);
-      pumpQueue();
-    };
-    w.onerror = (err) => {
-      slot.busy = false;
-      engineStatus.dataset.state = 'error';
-      engineStatus.querySelector('.status-text').textContent = 'Worker error';
-      showToast(err.message || 'Worker crashed');
-      pumpQueue();
-    };
-    workers.push(slot);
-    w.postMessage({ type: 'init', wasmUrl: WASM_URL });
+function notify(text) {
+  $('toast').textContent = text;
+  $('toast').classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3400);
+}
+
+function size(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1048576).toFixed(2)} MB`;
+}
+
+function format(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.byteLength < 10) return null;
+  if (view.getUint32(0) === 0x47494638) return 'GIF';
+  if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a) return null;
+  // PNG: look for acTL before the first IDAT, including .png-named animations.
+  for (let pos = 8; pos + 12 <= bytes.length; pos += view.getUint32(pos) + 12) {
+    const chunk = view.getUint32(pos + 4);
+    if (chunk === 0x6163544c) return 'APNG';
+    if (chunk === 0x49444154) break;
   }
+  return 'PNG';
 }
 
-function enqueueItem(item) {
-  item.status = 'queued';
-  item.error = null;
-  item.gen = state.settingsGen;
-  jobQueue.push({
-    item,
-    gen: state.settingsGen,
-    outFmt: state.outFmt,
-    autoIndex: state.mode,
-    effort: state.effort,
-    keepColor: state.keepColor,
-  });
-  pumpQueue();
+function imageUrl(bytes, fmt) {
+  return URL.createObjectURL(new Blob([bytes], { type: fmt === 'GIF' ? 'image/gif' : 'image/png' }));
 }
 
-function pumpQueue() {
+function options() {
+  return {
+    autoIndex: Number(settings.elements.autoIndex.value),
+    effort: Number(settings.elements.effort.value),
+    outFmt: Number(settings.elements.outFmt.value),
+    keepColor: Number($('keepColor').checked),
+  };
+}
+
+// A slot owns at most one transfer. Only the newest job can publish a result.
+function pump() {
   for (const slot of workers) {
-    if (slot.busy || !slot.ready) continue;
-    while (jobQueue.length > 0) {
-      const job = jobQueue.shift();
-      // Skip stale jobs if item was removed or superseded by newer settings
-      if (!state.items.includes(job.item) || job.gen !== job.item.gen) continue;
-      slot.busy = true;
-      job.item.status = 'running';
-      const jobId = state.nextJobId++;
-      inflightJobs.set(jobId, { item: job.item, gen: job.gen, slot });
-      // Copy input buffer for transfer so original stays intact for future re-runs
-      const copy = job.item.origBytes.slice();
-      slot.worker.postMessage(
-        {
-          type: 'optimize',
-          jobId,
-          wasmUrl: WASM_URL,
-          buffer: copy.buffer,
-          outFmt: job.outFmt,
-          autoIndex: job.autoIndex,
-          effort: job.effort,
-          keepColor: job.keepColor,
-        },
-        [copy.buffer]
-      );
-      render();
-      break;
+    if (!slot.ready || slot.job) continue;
+    if (!pending.length) break;
+    const item = pending.shift();
+    const buffer = item.bytes.slice().buffer;
+    slot.job = { item, id: item.jobId };
+    item.status = 'Squeezing…';
+    updateRow(item);
+    if (item === selected) $('workingText').textContent = item.status;
+    slot.worker.postMessage({ type: 'optimize', jobId: item.jobId, wasmUrl, buffer, ...options() }, [buffer]);
+  }
+}
+
+function startWorker() {
+  const worker = new Worker(new URL('./worker.js', import.meta.url));
+  const slot = { worker, ready: false, job: null };
+  workers.push(slot);
+  worker.onmessage = ({ data }) => {
+    if (data.type === 'init-error') return failed();
+    if (data.type === 'ready') {
+      slot.ready = true;
+      $('engineStatus').textContent = `Blood WASM · 267 KB gzipped · ${workers.filter(s => s.ready).length} local workers`;
+    } else if (slot.job?.id === data.jobId) {
+      const { item } = slot.job;
+      slot.job = null;
+      if (items.has(item) && item.jobId === data.jobId) finish(item, data);
     }
-  }
-}
-
-function handleJobDone(meta, msg) {
-  const { item, gen } = meta;
-  if (!state.items.includes(item) || gen !== item.gen) return;
-
-  if (msg.type === 'error') {
-    item.status = 'error';
-    item.error = msg.error;
-    render();
-    return;
-  }
-
-  const outBytes = new Uint8Array(msg.buffer);
-  if (item.optUrl) URL.revokeObjectURL(item.optUrl);
-  item.optBytes = outBytes;
-  item.optName = outputFileName(item.name, outBytes);
-  item.outFmtUsed = detectFormat(outBytes);
-  item.optUrl = URL.createObjectURL(new Blob([outBytes], { type: mimeForBytes(outBytes) }));
-  item.elapsedMs = msg.elapsedMs;
-  item.status = 'done';
-  render();
-}
-
-// =========================================================================
-// File Ingestion (Drop, Picker, Clipboard, Bundled Samples)
-// =========================================================================
-async function addBytesAsItem(name, bytes) {
-  const fmt = detectFormat(bytes);
-  if (fmt === 'UNKNOWN') {
-    showToast(`Skipped ${name} — PNG, APNG, or GIF only`);
-    return;
-  }
-  const origBlob = new Blob([bytes], { type: fmt === 'GIF' ? 'image/gif' : 'image/png' });
-  const origUrl = URL.createObjectURL(origBlob);
-
-  const item = {
-    id: state.nextItemId++,
-    name,
-    origBytes: bytes,
-    origUrl,
-    optBytes: null,
-    optUrl: null,
-    optName: name,
-    width: 0,
-    height: 0,
-    status: 'queued',
-    error: null,
-    elapsedMs: 0,
-    gen: state.settingsGen,
-    inputFmt: fmt,
-    outFmtUsed: fmt,
+    pump();
   };
-
-  // Probe natural image dimensions cleanly
-  const probe = new Image();
-  probe.onload = () => {
-    item.width = probe.naturalWidth;
-    item.height = probe.naturalHeight;
-    render();
-  };
-  probe.src = origUrl;
-
-  state.items.push(item);
-  if (state.selectedId === null) {
-    state.selectedId = item.id;
+  function failed() {
+    worker.terminate();
+    slot.ready = false;
+    slot.failed = true;
+    if (slot.job && items.has(slot.job.item) && slot.job.item.jobId === slot.job.id) {
+      fail(slot.job.item, 'Worker stopped. Try squeezing again.');
+    }
+    slot.job = null;
+    if (workers.every(s => s.failed)) {
+      $('engineStatus').textContent = 'Local engine unavailable';
+      notify('Could not start Skissa. Reload to try again.');
+      pending.splice(0).forEach(item => fail(item, 'Engine unavailable. Reload to retry.'));
+    }
+    pump();
   }
-  enqueueItem(item);
-  render();
+  worker.onerror = failed;
+  worker.postMessage({ type: 'init', wasmUrl });
 }
 
-async function addFileList(files) {
-  const arr = Array.from(files || []);
-  let added = 0;
-  for (const file of arr) {
-    const buf = await file.arrayBuffer();
-    await addBytesAsItem(file.name || 'pasted.png', new Uint8Array(buf));
-    added++;
+function enqueue(item) {
+  item.jobId = ++nextJob;
+  if (item.url) URL.revokeObjectURL(item.url);
+  item.url = item.output = item.error = null;
+  if (!workers.some(s => !s.failed)) return fail(item, 'Engine unavailable. Reload to retry.');
+  item.status = 'Queued';
+  pending.push(item);
+  updateRow(item);
+}
+
+// WASM is synchronous inside the worker. Retire a superseded run rather
+// than queue new settings behind a potentially expensive Max pass.
+function cancelObsolete() {
+  for (const slot of [...workers]) {
+    if (!slot.job || (items.has(slot.job.item) && slot.job.id === slot.job.item.jobId)) continue;
+    slot.worker.onmessage = slot.worker.onerror = null;
+    slot.worker.terminate();
+    workers.splice(workers.indexOf(slot), 1);
+    startWorker();
   }
-  if (added > 0 && state.items.length > 0 && state.selectedId === null) {
-    state.selectedId = state.items[0].id;
+}
+function rerun() {
+  $('modeHelp').textContent = [
+    'Keeps every pixel exactly as it is.',
+    'Protects flat colors in screenshots and UI.',
+    'Trades some color detail for smaller files.',
+  ][options().autoIndex];
+  pending.length = 0;
+  items.forEach(enqueue);
+  cancelObsolete();
+  if (selected) {
+    inspect();
+    updateTotals();
+    pump();
+  }
+}
+settings.addEventListener('change', rerun);
+// Let the native form reset finish restoring the checked controls first.
+settings.addEventListener('reset', () => setTimeout(rerun, 0));
+$('rerun').onclick = rerun;
+
+function fail(item, message) {
+  item.error = message;
+  item.status = 'Failed';
+  updateRow(item);
+  updateTotals();
+  if (item === selected) inspect();
+}
+
+function finish(item, data) {
+  if (data.type === 'error') {
+    return fail(item, data.error.includes('memory') ? 'Not enough memory. Try a smaller image.' : 'Could not process this image. Check the original or try Same output.');
+  }
+  const result = new Uint8Array(data.buffer);
+  item.target = format(result);
+  if (!item.target) return fail(item, 'Invalid output. Try another format.');
+  item.output = item.target === item.fmt && result.length > item.bytes.length ? item.bytes : result;
+  item.url = imageUrl(item.output, item.target);
+  item.outputName = item.name.replace(/\.(png|apng|gif)$/i, '') + (item.target === 'GIF' ? '.gif' : '.png');
+  item.ms = data.elapsedMs;
+  item.status = 'Done';
+  updateRow(item);
+  updateTotals();
+  if (item === selected) inspect();
+}
+
+// File intake. Don't retain unsupported data, or let a cleared batch reappear.
+async function intake(readFiles) {
+  const token = session;
+  loading++;
+  updateTotals();
+  let first = true;
+  let skipped = 0;
+  try {
+    const files = await readFiles();
+    for (const file of files) {
+      if (token !== session) return;
+      if (!/\.(png|apng|gif)$/i.test(file.name) && !/^image\/(png|apng|gif)$/.test(file.type)) {
+        skipped++;
+        continue;
+      }
+      let bytes;
+      try { bytes = new Uint8Array(await file.arrayBuffer()); }
+      catch { skipped++; continue; }
+      if (token !== session) return;
+      const fmt = format(bytes);
+      if (!fmt) { skipped++; continue; }
+      const name = (file.name || 'pasted.png').replace(/[/\\]/g, '_');
+      const item = { name, bytes, fmt, original: imageUrl(bytes, fmt) };
+      items.add(item);
+      createRow(item);
+      enqueue(item);
+      if (first) {
+        select(item);
+        first = false;
+      }
+      updateTotals();
+      pump();
+    }
+    if (token === session && (skipped || !files.length)) {
+      notify(`${skipped ? `Skipped ${skipped} unreadable or unsupported file${skipped === 1 ? '' : 's'}. ` : ''}Choose PNG, APNG or GIF images.`);
+    }
+  } catch {
+    notify('Could not read the files. Try choosing them directly.');
+  } finally {
+    if (token === session) { loading--; updateTotals(); }
   }
 }
 
-async function collectDroppedFiles(dataTransfer) {
+async function collectDrop(transfer) {
+  // DataTransfer access expires at the first await. Directory readers are paged.
   const files = [];
-  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
-  const entries = items
-    .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
-    .filter(Boolean);
-
-  if (entries.length > 0) {
-    async function walk(entry) {
-      if (entry.isFile) {
-        await new Promise((res) => entry.file((f) => { files.push(f); res(); }, () => res()));
-      } else if (entry.isDirectory) {
-        const reader = entry.createReader();
-        const batch = await new Promise((res) => reader.readEntries(res, () => res([])));
+  const entries = Array.from(transfer.items || [], i => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...transfer.files];
+  async function walk(entry) {
+    if (entry.isFile) {
+      const file = await new Promise(resolve => entry.file(resolve, () => resolve(null)));
+      if (file) files.push(file);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      while (true) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
         for (const child of batch) await walk(child);
       }
     }
-    for (const e of entries) await walk(e);
-    return files;
   }
-  return Array.from(dataTransfer.files || []);
+  for (const entry of entries) await walk(entry);
+  return files;
 }
 
-// =========================================================================
-// Segmented Controls (Emil Kowalski clip-path synced active copy)
-// =========================================================================
-function updateSegmentedClip(segEl, instant = false) {
-  const track = segEl.querySelector('.segmented-track');
-  const copy = segEl.querySelector('.segmented-active-copy');
-  const active = track.querySelector('.seg-btn[aria-checked="true"]');
-  if (!active || !copy) return;
-
-  const trackW = track.offsetWidth;
-  if (trackW === 0) return;
-  const left = active.offsetLeft;
-  const right = Math.max(0, trackW - (left + active.offsetWidth));
-
-  if (instant) copy.classList.add('no-anim');
-  copy.style.clipPath = `inset(0 ${right}px 0 ${left}px round 6px)`;
-  if (instant) {
-    copy.getBoundingClientRect();
-    copy.classList.remove('no-anim');
-  }
-}
-
-function initSegmentedControls() {
-  document.querySelectorAll('.segmented').forEach((segEl) => {
-    const key = segEl.dataset.segmented;
-    const btns = Array.from(segEl.querySelectorAll('.seg-btn'));
-    btns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const val = Number(btn.dataset.value);
-        if (state[key] === val) return;
-        state[key] = val;
-        btns.forEach((b) => b.setAttribute('aria-checked', b === btn ? 'true' : 'false'));
-        updateSegmentedClip(segEl, false);
-        rerunAllItems();
-      });
-    });
-    updateSegmentedClip(segEl, true);
-  });
-
-  window.addEventListener('resize', () => {
-    document.querySelectorAll('.segmented').forEach((el) => updateSegmentedClip(el, true));
-  });
-}
-
-function rerunAllItems() {
-  if (state.items.length === 0) return;
-  state.settingsGen++;
-  for (const item of state.items) {
-    enqueueItem(item);
-  }
-  render();
-}
-
-// =========================================================================
-// Split-Wipe Comparison Loupe (1:1 pointer tracking + pointer capture)
-// =========================================================================
-function setSplitPct(pct) {
-  state.splitPct = Math.max(0, Math.min(100, pct));
-  loupeOpt.style.clipPath = `inset(0 0 0 ${state.splitPct}%)`;
-  loupeDivider.style.left = `${state.splitPct}%`;
-  loupeDivider.setAttribute('aria-valuenow', String(Math.round(state.splitPct)));
-}
-
-let activePointerId = null;
-
-function pointerToPct(clientX) {
-  const rect = loupeFrame.getBoundingClientRect();
-  if (rect.width <= 0) return 50;
-  return ((clientX - rect.left) / rect.width) * 100;
-}
-
-loupeDivider.addEventListener('pointerdown', (e) => {
-  if (activePointerId !== null) return;
-  activePointerId = e.pointerId;
-  loupeDivider.setPointerCapture(e.pointerId);
-  setSplitPct(pointerToPct(e.clientX));
+let depth = 0;
+window.addEventListener('dragenter', e => {
+  if (!e.dataTransfer.types.includes('Files')) return;
   e.preventDefault();
+  depth++;
+  $('drag').hidden = false;
 });
-
-loupeFrame.addEventListener('pointerdown', (e) => {
-  if (e.target === loupeDivider || loupeDivider.contains(e.target)) return;
-  if (activePointerId !== null) return;
-  activePointerId = e.pointerId;
-  loupeFrame.setPointerCapture(e.pointerId);
-  setSplitPct(pointerToPct(e.clientX));
-});
-
-function onPointerMove(e) {
-  if (e.pointerId !== activePointerId) return;
-  setSplitPct(pointerToPct(e.clientX));
-}
-
-function onPointerUp(e) {
-  if (e.pointerId !== activePointerId) return;
-  activePointerId = null;
-}
-
-loupeDivider.addEventListener('pointermove', onPointerMove);
-loupeDivider.addEventListener('pointerup', onPointerUp);
-loupeDivider.addEventListener('pointercancel', onPointerUp);
-loupeFrame.addEventListener('pointermove', onPointerMove);
-loupeFrame.addEventListener('pointerup', onPointerUp);
-loupeFrame.addEventListener('pointercancel', onPointerUp);
-
-loupeDivider.addEventListener('keydown', (e) => {
-  const step = e.shiftKey ? 10 : 2;
-  if (e.key === 'ArrowLeft') { setSplitPct(state.splitPct - step); e.preventDefault(); }
-  else if (e.key === 'ArrowRight') { setSplitPct(state.splitPct + step); e.preventDefault(); }
-  else if (e.key === 'Home') { setSplitPct(0); e.preventDefault(); }
-  else if (e.key === 'End') { setSplitPct(100); e.preventDefault(); }
-});
-
-// Backdrop & Zoom controls
-document.querySelectorAll('[data-backdrop]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    state.backdrop = btn.dataset.backdrop;
-    document.querySelectorAll('[data-backdrop]').forEach((b) => b.classList.toggle('is-active', b === btn));
-    loupeViewport.classList.remove('backdrop-checker', 'backdrop-light', 'backdrop-dark');
-    loupeViewport.classList.add(`backdrop-${state.backdrop}`);
-  });
-});
-
-document.querySelectorAll('[data-zoom]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    state.zoom = btn.dataset.zoom;
-    document.querySelectorAll('[data-zoom]').forEach((b) => b.classList.toggle('is-active', b === btn));
-    applyZoom();
-  });
-});
-
-function applyZoom() {
-  const item = state.items.find((x) => x.id === state.selectedId);
-  if (!item || state.zoom === 'fit' || !item.width) {
-    loupeFrame.classList.remove('is-zoomed');
-    loupeOrig.style.width = '';
-    loupeOrig.style.height = '';
-    return;
-  }
-  const scale = Number(state.zoom);
-  loupeFrame.classList.add('is-zoomed');
-  loupeOrig.style.width = `${item.width * scale}px`;
-  loupeOrig.style.height = `${item.height * scale}px`;
-}
-
-// =========================================================================
-// Downloads (Single & Zero-Dep Batch ZIP)
-// =========================================================================
-function triggerDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function downloadItem(item) {
-  if (!item || !item.optBytes) return;
-  const blob = new Blob([item.optBytes], { type: mimeForBytes(item.optBytes) });
-  triggerDownload(blob, item.optName);
-}
-
-function downloadAllZip() {
-  const ready = state.items.filter((i) => i.status === 'done' && i.optBytes);
-  if (ready.length === 0) return;
-  if (ready.length === 1) {
-    downloadItem(ready[0]);
-    return;
-  }
-  // Deduplicate filenames inside the ZIP
-  const used = new Map();
-  const entries = ready.map((item) => {
-    let name = item.optName;
-    if (used.has(name)) {
-      const n = used.get(name) + 1;
-      used.set(name, n);
-      name = name.replace(/(\.[^.]+)$/, `-${n}$1`);
-    } else {
-      used.set(name, 1);
-    }
-    return { name, bytes: item.optBytes };
-  });
-  const zipBlob = buildZip(entries);
-  triggerDownload(zipBlob, `skissa-batch-${ready.length}.zip`);
-  showToast(`Downloaded ${ready.length} files in ZIP`);
-}
-
-// =========================================================================
-// Rendering
-// =========================================================================
-function render() {
-  const hasItems = state.items.length > 0;
-  dropEmpty.hidden = hasItems;
-  inspector.hidden = !hasItems;
-  ledgerEmpty.hidden = hasItems;
-
-  // Ensure selectedId points to a valid item
-  if (hasItems && !state.items.some((i) => i.id === state.selectedId)) {
-    state.selectedId = state.items[0].id;
-  }
-
-  // Ledger totals
-  const count = state.items.length;
-  ledgerCount.textContent = count === 1 ? '1 file' : `${count} files`;
-
-  const doneItems = state.items.filter((i) => i.status === 'done' && i.optBytes);
-  const totalOrig = state.items.reduce((s, i) => s + i.origBytes.length, 0);
-  const doneOrig = doneItems.reduce((s, i) => s + i.origBytes.length, 0);
-  const doneOpt = doneItems.reduce((s, i) => s + i.optBytes.length, 0);
-
-  if (!hasItems) {
-    totalsBytes.textContent = 'Drop files to begin';
-    totalsPct.textContent = '';
-  } else if (doneItems.length === 0) {
-    totalsBytes.textContent = `${fmtBytes(totalOrig)} queued…`;
-    totalsPct.textContent = '';
-  } else {
-    const diff = doneOrig - doneOpt;
-    const pct = doneOrig > 0 ? (diff / doneOrig) * 100 : 0;
-    totalsBytes.textContent = `${fmtBytes(doneOrig)} → ${fmtBytes(doneOpt)}`;
-    totalsPct.textContent = diff > 0 ? `−${pct.toFixed(1)}%` : diff === 0 ? '0.0%' : `+${Math.abs(pct).toFixed(1)}%`;
-    totalsPct.style.color = diff >= 0 ? 'var(--accent)' : 'var(--warn)';
-  }
-
-  downloadAllBtn.disabled = doneItems.length === 0;
-  downloadAllBtn.lastChild.textContent = doneItems.length === 1 ? ' Download file' : ' Download ZIP';
-  rerunAllBtn.disabled = !hasItems;
-  clearAllBtn.disabled = !hasItems;
-
-  // Render selected item in Split-Wipe Inspector
-  const sel = state.items.find((i) => i.id === state.selectedId);
-  if (sel) {
-    inspName.textContent = sel.status === 'done' ? sel.optName : sel.name;
-    const dims = sel.width ? `${sel.width} × ${sel.height}` : '…';
-    const fmtLabel = sel.status === 'done' && sel.outFmtUsed !== sel.inputFmt
-      ? `${sel.inputFmt} → ${sel.outFmtUsed}`
-      : sel.inputFmt;
-    inspMeta.textContent = `${dims} · ${fmtLabel}`;
-
-    if (loupeOrig.src !== sel.origUrl) {
-      loupeOrig.src = sel.origUrl;
-    }
-    const targetOptUrl = sel.optUrl || sel.origUrl;
-    if (loupeOpt.src !== targetOptUrl) {
-      loupeOpt.src = targetOptUrl;
-    }
-    applyZoom();
-
-    badgeOrigSize.textContent = fmtBytes(sel.origBytes.length);
-    if (sel.status === 'done' && sel.optBytes) {
-      badgeOptTag.textContent = sel.outFmtUsed === sel.inputFmt ? 'Optimized' : sel.outFmtUsed;
-      badgeOptSize.textContent = fmtBytes(sel.optBytes.length);
-      const saved = sel.origBytes.length - sel.optBytes.length;
-      const pct = sel.origBytes.length > 0 ? (saved / sel.origBytes.length) * 100 : 0;
-      if (saved > 0) {
-        inspDelta.textContent = `Saved ${fmtBytes(saved)} (−${pct.toFixed(1)}%) · ${sel.elapsedMs} ms`;
-        inspDelta.style.color = 'var(--accent)';
-      } else if (saved === 0) {
-        inspDelta.textContent = `Already optimal (0 B) · ${sel.elapsedMs} ms`;
-        inspDelta.style.color = 'var(--ink-2)';
-      } else {
-        inspDelta.textContent = `+${fmtBytes(-saved)} (${sel.inputFmt} → ${sel.outFmtUsed}) · ${sel.elapsedMs} ms`;
-        inspDelta.style.color = 'var(--warn)';
-      }
-      inspDownloadBtn.disabled = false;
-      loupeWorking.hidden = true;
-    } else if (sel.status === 'error') {
-      badgeOptTag.textContent = 'Error';
-      badgeOptSize.textContent = '—';
-      inspDelta.textContent = sel.error || 'Compression failed';
-      inspDelta.style.color = 'var(--warn)';
-      inspDownloadBtn.disabled = true;
-      loupeWorking.hidden = true;
-    } else {
-      badgeOptTag.textContent = sel.status === 'running' ? 'Working' : 'Queued';
-      badgeOptSize.textContent = '…';
-      inspDelta.textContent = '';
-      inspDownloadBtn.disabled = true;
-      loupeWorkingLabel.textContent = sel.status === 'running' ? 'Compressing in WebAssembly…' : 'Queued for worker…';
-      loupeWorking.hidden = false;
-    }
-  }
-
-  // Render ledger rows cleanly (reuse/rebuild lightweight list)
-  const existingRows = Array.from(ledgerList.querySelectorAll('.ledger-row'));
-  existingRows.forEach((el) => el.remove());
-
-  for (const item of state.items) {
-    const row = document.createElement('div');
-    row.className = `ledger-row${item.id === state.selectedId ? ' is-selected' : ''}`;
-    row.setAttribute('role', 'option');
-    row.setAttribute('aria-selected', item.id === state.selectedId ? 'true' : 'false');
-    row.tabIndex = 0;
-
-    let statsHtml = '';
-    if (item.status === 'done' && item.optBytes) {
-      const saved = item.origBytes.length - item.optBytes.length;
-      const pct = item.origBytes.length > 0 ? (saved / item.origBytes.length) * 100 : 0;
-      const pillClass = saved > 0 ? '' : saved === 0 ? ' is-neutral' : ' is-warn';
-      const pillText = saved > 0 ? `−${pct.toFixed(1)}%` : saved === 0 ? '0%' : `+${Math.abs(pct).toFixed(1)}%`;
-      statsHtml = `
-        <span class="mono">${fmtBytes(item.origBytes.length)} → ${fmtBytes(item.optBytes.length)}</span>
-        <span class="savings-pill${pillClass}">${pillText}</span>
-        <span class="mono">${item.elapsedMs}ms</span>
-      `;
-    } else if (item.status === 'error') {
-      statsHtml = `<span class="savings-pill is-warn">Error</span><span>${item.error || 'Failed'}</span>`;
-    } else {
-      statsHtml = `
-        <span class="mono">${fmtBytes(item.origBytes.length)}</span>
-        <span class="savings-pill is-neutral">${item.status === 'running' ? 'Compressing…' : 'Queued'}</span>
-      `;
-    }
-
-    row.innerHTML = `
-      <img class="row-thumb" src="${item.optUrl || item.origUrl}" alt="">
-      <div class="row-info">
-        <div class="row-name" title="${item.name.replace(/"/g, '&quot;')}">${item.status === 'done' ? item.optName : item.name}</div>
-        <div class="row-stats">${statsHtml}</div>
-      </div>
-      <div class="row-actions">
-        <button type="button" class="row-btn" data-act="dl" title="Download" aria-label="Download ${item.name}" ${item.status !== 'done' ? 'disabled' : ''}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-        <button type="button" class="row-btn" data-act="rm" title="Remove" aria-label="Remove ${item.name}">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
-          </svg>
-        </button>
-      </div>
-    `;
-
-    row.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-act]');
-      if (btn) {
-        e.stopPropagation();
-        if (btn.dataset.act === 'dl') downloadItem(item);
-        else if (btn.dataset.act === 'rm') removeItem(item.id);
-        return;
-      }
-      state.selectedId = item.id;
-      render();
-    });
-
-    row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        state.selectedId = item.id;
-        render();
-        e.preventDefault();
-      }
-    });
-
-    ledgerList.appendChild(row);
-  }
-}
-
-function removeItem(id) {
-  const idx = state.items.findIndex((i) => i.id === id);
-  if (idx < 0) return;
-  const [removed] = state.items.splice(idx, 1);
-  if (removed.origUrl) URL.revokeObjectURL(removed.origUrl);
-  if (removed.optUrl) URL.revokeObjectURL(removed.optUrl);
-  if (state.selectedId === id) {
-    state.selectedId = state.items[Math.min(idx, state.items.length - 1)]?.id ?? null;
-  }
-  render();
-}
-
-function clearAllItems() {
-  for (const item of state.items) {
-    if (item.origUrl) URL.revokeObjectURL(item.origUrl);
-    if (item.optUrl) URL.revokeObjectURL(item.optUrl);
-  }
-  state.items = [];
-  state.selectedId = null;
-  render();
-}
-
-// =========================================================================
-// Event Wiring
-// =========================================================================
-chooseFilesBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  fileInput.click();
-});
-addMoreBtn.addEventListener('click', () => fileInput.click());
-
-dropZone.addEventListener('click', (e) => {
-  if (e.target.closest('.sample-chip') || e.target.closest('button')) return;
-  fileInput.click();
-});
-dropZone.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') {
-    if (e.target === dropZone) {
-      fileInput.click();
-      e.preventDefault();
-    }
-  }
-});
-
-fileInput.addEventListener('change', async () => {
-  if (fileInput.files && fileInput.files.length > 0) {
-    await addFileList(fileInput.files);
-    fileInput.value = '';
-  }
-});
-
-// Bundled real 1-click samples
-document.querySelectorAll('.sample-chip').forEach((btn) => {
-  btn.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    const url = btn.dataset.sample;
-    const name = btn.dataset.name;
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const buf = await resp.arrayBuffer();
-      await addBytesAsItem(name, new Uint8Array(buf));
-    } catch (err) {
-      showToast(`Could not load sample: ${err.message}`);
-    }
-  });
-});
-
-// Full-window drag & drop
-let dragDepth = 0;
-window.addEventListener('dragenter', (e) => {
-  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
-  e.preventDefault();
-  dragDepth++;
-  dragOverlay.classList.add('is-visible');
-});
-window.addEventListener('dragover', (e) => {
-  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
+window.addEventListener('dragover', e => {
+  if (!e.dataTransfer.types.includes('Files')) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = 'copy';
 });
 window.addEventListener('dragleave', () => {
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dragOverlay.classList.remove('is-visible');
+  depth = Math.max(0, depth - 1);
+  if (!depth) $('drag').hidden = true;
 });
-window.addEventListener('drop', async (e) => {
+window.addEventListener('drop', e => {
   e.preventDefault();
-  dragDepth = 0;
-  dragOverlay.classList.remove('is-visible');
-  const files = await collectDroppedFiles(e.dataTransfer);
-  if (files.length > 0) await addFileList(files);
+  depth = 0;
+  $('drag').hidden = true;
+  intake(() => collectDrop(e.dataTransfer));
 });
+window.addEventListener('paste', e => {
+  const files = Array.from(e.clipboardData?.files || []);
+  if (!files.length) return;
+  e.preventDefault();
+  intake(() => files);
+});
+$('add').onclick = $('dropZone').onclick = () => $('fileInput').click();
+$('fileInput').onchange = e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (files.length) intake(() => files);
+};
+if (/Mac|iPhone|iPad/.test(navigator.platform)) $('modifier').textContent = 'Cmd';
+for (const button of document.querySelectorAll('.samples button')) {
+  button.onclick = () => intake(async () => {
+    const url = button.querySelector('img').src;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Sample unavailable');
+    return [new File([await response.blob()], url.split('/').pop())];
+  });
+}
 
-// Clipboard paste (Cmd/Ctrl+V)
-window.addEventListener('paste', async (e) => {
-  const items = Array.from(e.clipboardData?.items || []);
-  const files = [];
-  for (const it of items) {
-    if (it.kind === 'file' && (it.type === 'image/png' || it.type === 'image/gif')) {
-      const f = it.getAsFile();
-      if (f) files.push(f);
-    }
+// Keep row identity, thumbnail playback and keyboard focus through worker replies.
+function createRow(item) {
+  const row = $('row').content.firstElementChild.cloneNode(true);
+  item.row = row;
+  const img = new Image();
+  img.alt = '';
+  img.draggable = false;
+  img.onerror = () => img.remove();
+  img.onload = () => {
+    item.width = img.naturalWidth;
+    item.height = img.naturalHeight;
+    if (item === selected) { updateMeta(); placeImages(); }
+  };
+  img.src = item.original;
+  row.querySelector('.thumb').append(img);
+  row.querySelector('b').textContent = item.name;
+  row.querySelector('b').title = item.name;
+  row.querySelector('.select').onclick = () => select(item);
+  row.querySelector('.download').onclick = () => download(item.url, item.outputName);
+  row.querySelector('.remove').onclick = () => remove(item);
+  row.querySelector('.download').setAttribute('aria-label', `Download ${item.name}`);
+  row.querySelector('.remove').setAttribute('aria-label', `Remove ${item.name}`);
+  $('rows').append(row);
+}
+
+function delta(node, item) {
+  const saved = item.bytes.length - item.output.length;
+  node.dataset.trend = saved < 0 ? 'grew' : saved ? 'saved' : 'same';
+  node.textContent = saved ? `${saved > 0 ? '−' : '+'}${(100 * Math.abs(saved) / item.bytes.length).toFixed(1)}%` : '0%';
+  node.title = saved === 0 ? 'Already optimized' : `${size(Math.abs(saved))} ${saved < 0 ? 'larger' : 'saved'}`;
+}
+function conversion(item) {
+  return item.output && item.fmt !== item.target ? `${item.fmt} → ${item.target}` : item.fmt;
+}
+function updateRow(item) {
+  const { row, bytes, output } = item;
+  row.querySelector('.format').textContent = conversion(item);
+  row.querySelector('.download').disabled = !output;
+  row.querySelector('small').textContent = `${size(bytes.length)} ${output ? `→ ${size(output.length)}` : `· ${item.status}`}`;
+  const badge = row.querySelector('strong');
+  if (output) delta(badge, item);
+  else badge.textContent = '';
+  const fraction = output ? Math.max(0, 1 - output.length / bytes.length) : 0;
+  row.querySelector('.meter i').style.transform = `scaleX(${fraction})`;
+}
+function updateTotals() {
+  const empty = !items.size;
+  $('queue').hidden = $('inspector').hidden = empty;
+  $('dropZone').hidden = !empty;
+  if (empty) return;
+  let before = 0, after = 0, done = 0, errors = 0;
+  for (const item of items) {
+    if (item.error) errors++;
+    if (!item.output) continue;
+    before += item.bytes.length;
+    after += item.output.length;
+    done++;
   }
-  if (files.length > 0) {
+  const busy = loading || done + errors < items.size;
+  $('count').textContent = items.size;
+  $('zip').disabled = !done || busy;
+  $('zip').title = `Download ${done} successful result${done === 1 ? '' : 's'}`;
+  const change = before === after ? 'No change' : `${size(Math.abs(before - after))} ${before > after ? 'saved' : 'larger'}`;
+  const total = busy ? `${done} of ${items.size} ready` : done ? `${size(before)} → ${size(after)} · ${change}` : 'No results';
+  $('total').textContent = errors ? `${total} · ${errors} failed` : total;
+}
+function select(item) {
+  selected?.row.querySelector('.select').removeAttribute('aria-current');
+  selected = item;
+  updateTotals();
+  if (!selected) {
+    stopPress();
+    clearImages();
+    $('dropZone').prepend(press);
+    $('chooseFilesBtn').focus({ preventScroll: true });
+    return;
+  }
+  item.row.querySelector('.select').setAttribute('aria-current', 'true');
+  setZoom('fit');
+  setSplit(50);
+  inspect();
+  if (canvas.getBoundingClientRect().top < 0) $('inspector').scrollIntoView({ block: 'center' });
+}
+function discard(item) {
+  items.delete(item);
+  item.row.remove();
+  URL.revokeObjectURL(item.original);
+  if (item.url) URL.revokeObjectURL(item.url);
+}
+function remove(item) {
+  const index = pending.indexOf(item);
+  if (index !== -1) pending.splice(index, 1);
+  discard(item);
+  cancelObsolete();
+  if (item === selected) select(items.values().next().value || null);
+  else updateTotals();
+}
+$('clear').onclick = () => {
+  session++;
+  loading = 0;
+  pending.length = 0;
+  items.forEach(discard);
+  cancelObsolete();
+  select(null);
+};
+
+// The press closes as a job starts, releases on its result, never delays saving.
+const working = $('working');
+let releaseTimer, hideTimer, startTime, clock;
+function stopPress() {
+  clearInterval(clock);
+  clearTimeout(releaseTimer);
+  clearTimeout(hideTimer);
+  working.classList.remove('squeezing');
+  working.hidden = true;
+}
+function startPress() {
+  stopPress();
+  working.prepend(press);
+  working.hidden = false;
+  $('workingText').textContent = selected.error || selected.status;
+  startTime = performance.now();
+  $('runtime').textContent = '';
+  if (!selected.error) {
+    const bytes = size(selected.bytes.length);
+    $('runtime').textContent = bytes;
+    clock = setInterval(() => {
+      const seconds = ((performance.now() - startTime) / 1000).toFixed(1);
+      $('runtime').textContent = `${bytes} · ${seconds} s`;
+    }, 100);
+    press.getBoundingClientRect();
+    working.classList.add('squeezing');
+  }
+}
+function celebrate() {
+  const colors = ['#ff688a', '#704aff', '#ffbc00', '#20c9a0'];
+  for (let i = 0; i < 10; i++) {
+    const angle = Math.PI * i / 5;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const star = document.createElementNS(svg.namespaceURI, 'use');
+    svg.classList.add('burst');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', colors[i % colors.length]);
+    star.setAttribute('href', '#star');
+    svg.append(star);
+    $('delta').append(svg);
+    const pos = n => `translate(${Math.cos(angle) * n}px,${Math.sin(angle) * n * .65}px)`;
+    svg.animate([{ transform: pos(20) }, { transform: pos(68), opacity: 0 }], {
+      duration: 280, easing: getComputedStyle(svg).getPropertyValue('--ease-out'),
+    }).onfinish = () => svg.remove();
+  }
+}
+function releasePress() {
+  clearInterval(clock);
+  if (working.hidden || reduced.matches || !working.classList.contains('squeezing')) return stopPress();
+  const saved = selected.bytes.length - selected.output.length;
+  $('workingText').textContent = saved > 0 ? `${size(saved)} saved!` : 'Ready';
+  $('runtime').textContent = `${size(selected.bytes.length)} → ${size(selected.output.length)}`;
+  if (saved > 0) celebrate();
+  releaseTimer = setTimeout(() => {
+    working.classList.remove('squeezing');
+    hideTimer = setTimeout(stopPress, 220);
+  }, Math.max(0, 150 - (performance.now() - startTime)));
+}
+$('dropZone').addEventListener('pointermove', e => {
+  if (reduced.matches || e.pointerType !== 'mouse') return;
+  const rect = press.getBoundingClientRect();
+  const x = e.clientX - rect.x - rect.width / 2;
+  const y = e.clientY - rect.y - rect.height / 2;
+  const distance = Math.max(80, Math.hypot(x, y));
+  $('eyes').style.transform = `translate(${x * 6 / distance}px,${y * 6 / distance}px)`;
+});
+$('dropZone').onpointerleave = () => { $('eyes').style.transform = ''; };
+
+// Clip BOTH layers: a transparent pixel on the right must never reveal the input.
+const divider = $('divider');
+let split = 50;
+let zoom = 'fit';
+let panX = 0, panY = 0;
+let drag = null;
+let peekPointer = null;
+let previewUrl;
+const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+function setSplit(value) {
+  split = clamp(value, 0, 100);
+  $('original').style.clipPath = `inset(0 ${100 - split}% 0 0)`;
+  $('result').style.clipPath = `inset(0 0 0 ${split}%)`;
+  divider.style.transform = `translateX(${canvas.clientWidth * split / 100}px)`;
+  divider.setAttribute('aria-valuenow', Math.round(split));
+  divider.setAttribute('aria-valuetext', `${Math.round(split)}% original`);
+}
+function placeImages() {
+  if (!selected?.width) return;
+  const width = selected.width * Number(zoom);
+  const height = selected.height * Number(zoom);
+  const maxX = Math.max(0, (width - canvas.clientWidth) / 2);
+  const maxY = Math.max(0, (height - canvas.clientHeight) / 2);
+  panX = clamp(panX, -maxX, maxX);
+  panY = clamp(panY, -maxY, maxY);
+  // Snap zoomed origins to CSS pixels even for odd-width viewports.
+  const left = Math.round((canvas.clientWidth - width) / 2 + panX);
+  const top = Math.round((canvas.clientHeight - height) / 2 + panY);
+  for (const img of canvas.querySelectorAll('img')) {
+    img.style.width = zoom === 'fit' ? '' : `${width}px`;
+    img.style.height = zoom === 'fit' ? '' : `${height}px`;
+    img.style.inset = '0 auto auto 0';
+    img.style.transform = zoom === 'fit' ? '' : `translate(${left}px,${top}px)`;
+  }
+}
+function setZoom(value) {
+  zoom = value;
+  panX = panY = 0;
+  canvas.classList.toggle('detail', zoom !== 'fit');
+  document.querySelectorAll('[data-zoom]').forEach(btn => btn.setAttribute('aria-pressed', btn.dataset.zoom === zoom));
+  placeImages();
+}
+for (const btn of document.querySelectorAll('[data-zoom]')) btn.onclick = () => setZoom(btn.dataset.zoom);
+const swatches = document.querySelectorAll('[data-backdrop]');
+for (const btn of swatches) btn.onclick = () => {
+  for (const swatch of swatches) {
+    canvas.classList.toggle(swatch.dataset.backdrop, btn === swatch);
+    swatch.setAttribute('aria-pressed', btn === swatch);
+  }
+};
+new ResizeObserver(() => { setSplit(split); placeImages(); }).observe(canvas);
+function clearImages() {
+  $('original').replaceChildren();
+  $('result').replaceChildren();
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+}
+function updateMeta() {
+  const it = selected;
+  const dims = it.width ? `${it.width} × ${it.height} · ` : '';
+  $('metadata').textContent = `${dims}${conversion(it)}${it.output ? ` · ${it.ms} ms` : ''}`;
+}
+function inspect() {
+  const it = selected;
+  drag = null;
+  peek(false);
+  clearImages();
+  $('filename').textContent = $('filename').title = it.output ? it.outputName : it.name;
+  updateMeta();
+  $('delta').hidden = !it.output;
+  $('save').disabled = $('peek').disabled = !it.output;
+  divider.hidden = !it.output;
+  $('before').textContent = `Original · ${size(it.bytes.length)}`;
+  if (!it.output) return startPress();
+  delta($('delta'), it);
+  $('after').textContent = `Squeezed · ${size(it.output.length)}`;
+  // Fresh object URLs start both animations together rather than sharing a running thumbnail.
+  previewUrl = imageUrl(it.bytes, it.fmt);
+  for (const [layer, src] of [['original', previewUrl], ['result', it.url]]) {
+    const img = new Image();
+    img.alt = layer === 'original' ? it.name : it.outputName;
+    img.draggable = false;
+    img.onerror = () => { img.remove(); notify('Preview unavailable in this browser.'); };
+    img.src = src;
+    $(layer).append(img);
+  }
+  placeImages();
+  setSplit(split);
+  releasePress();
+  if (document.activeElement.matches('.samples button,.select')) divider.focus({ preventScroll: true });
+}
+function track(e) {
+  if (drag?.id !== e.pointerId) return;
+  if (drag.pan) {
+    panX = drag.panX + e.clientX - drag.x;
+    panY = drag.panY + e.clientY - drag.y;
+    placeImages();
+  } else {
+    const rect = canvas.getBoundingClientRect();
+    setSplit((e.clientX - rect.left) / rect.width * 100);
+  }
+}
+canvas.onpointerdown = e => {
+  if (!selected?.output || drag || !e.isPrimary || e.button !== 0 || peekPointer !== null) return;
+  stopPress();
+  divider.focus({ preventScroll: true });
+  canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, pan: zoom !== 'fit' && !divider.contains(e.target), x: e.clientX, y: e.clientY, panX, panY, split };
+  track(e);
+};
+canvas.onpointermove = track;
+canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = e => {
+  if (drag?.id !== e.pointerId) return;
+  if (e.type === 'pointercancel') {
+    setSplit(drag.split);
+    ({ panX, panY } = drag);
+    placeImages();
+  }
+  drag = null;
+};
+function peek(on) {
+  if (on) stopPress();
+  else peekPointer = null;
+  canvas.classList.toggle('peeking', on);
+  $('peek').setAttribute('aria-pressed', on);
+}
+$('peek').onpointerdown = e => {
+  if (!selected?.output || !e.isPrimary || e.button !== 0 || peekPointer !== null || drag) return;
+  peekPointer = e.pointerId;
+  $('peek').setPointerCapture(e.pointerId);
+  peek(true);
+};
+$('peek').onpointerup = $('peek').onpointercancel = $('peek').onlostpointercapture = e => {
+  if (peekPointer === e.pointerId) peek(false);
+};
+window.addEventListener('keydown', e => {
+  if (!selected?.output || e.altKey || e.ctrlKey || e.metaKey || ($('help').hidePopover && $('help').matches(':popover-open'))) return;
+  if (e.target.closest('button:not(#peek),input,textarea,select,[contenteditable]')) return;
+  if (e.code === 'Space') {
     e.preventDefault();
-    await addFileList(files);
-    showToast(`Pasted ${files.length} image${files.length > 1 ? 's' : ''}`);
+    peek(true);
+    return;
   }
+  const step = e.shiftKey ? 10 : 2;
+  if (e.key === 'ArrowLeft') setSplit(split - step);
+  else if (e.key === 'ArrowRight') setSplit(split + step);
+  else if (e.target === divider && e.key === 'Home') setSplit(0);
+  else if (e.target === divider && e.key === 'End') setSplit(100);
+  else return;
+  stopPress();
+  e.preventDefault();
 });
+window.addEventListener('keyup', e => { if (e.code === 'Space') peek(false); });
+window.addEventListener('blur', () => { peek(false); drag = null; });
 
-keepColorToggle.addEventListener('change', () => {
-  state.keepColor = keepColorToggle.checked ? 1 : 0;
-  rerunAllItems();
-});
-
-inspDownloadBtn.addEventListener('click', () => {
-  const sel = state.items.find((i) => i.id === state.selectedId);
-  downloadItem(sel);
-});
-downloadAllBtn.addEventListener('click', downloadAllZip);
-rerunAllBtn.addEventListener('click', rerunAllItems);
-clearAllBtn.addEventListener('click', clearAllItems);
-
-// Theme toggle
-themeBtn.addEventListener('click', () => {
-  const root = document.documentElement;
-  const cur = root.getAttribute('data-theme');
-  const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (sysDark ? 'light' : 'dark');
-  root.setAttribute('data-theme', next);
-  try { localStorage.setItem('skissa-theme', next); } catch {}
-});
-
-// Restore saved theme
-try {
-  const saved = localStorage.getItem('skissa-theme');
-  if (saved === 'light' || saved === 'dark') {
-    document.documentElement.setAttribute('data-theme', saved);
+function download(url, name) {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+$('save').onclick = () => download(selected.url, selected.outputName);
+$('zip').onclick = () => {
+  const used = new Set();
+  const entries = [];
+  for (const item of items) {
+    if (!item.output) continue;
+    let name = item.outputName;
+    for (let n = 2; used.has(name.toLowerCase()); n++) {
+      name = item.outputName.replace(/(\.[^.]+)$/, `-${n}$1`);
+    }
+    used.add(name.toLowerCase());
+    entries.push({ name, bytes: item.output });
   }
-} catch {}
+  if (entries.length > 65535 || entries.reduce((sum, entry) => sum + entry.bytes.length + 76 + 8 * entry.name.length, 22) >= 2 ** 32) {
+    return notify('Too large for one ZIP. Download smaller batches.');
+  }
+  try {
+    const url = URL.createObjectURL(buildZip(entries));
+    download(url, `skissa-${entries.length}.zip`);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch { notify('Could not build the ZIP. Try a smaller batch.'); }
+};
+$('themeBtn').onclick = () => {
+  theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  applyTheme();
+  try { localStorage.setItem('skissa-theme', theme); } catch {}
+};
 
-// Boot
-initSegmentedControls();
-setSplitPct(50);
-initWorkerPool();
-render();
+rerun();
+const poolSize = Math.min(6, Math.max(2, navigator.hardwareConcurrency || 4));
+for (let i = 0; i < poolSize; i++) startWorker();

@@ -1,16 +1,23 @@
-# Skissa Web — Design System (`DESIGN.md`)
+# Skissa · The squeeze press
 
-## Mode & Surface Direction
-- **Mode:** Operate (daily-use precision compression bench; interface recedes behind the image and byte ledger).
-- **Color strategy:** Restrained studio workbench — warm-stone daylight surface (`#f4f3ef` ground, `#ffffff` elevated bench, `#161614` ink, deep press-emerald `#0f6d4a` reserved strictly for primary actions and verified byte savings, `#b5451b` for errors/size growth), with automatic darkroom inversion (`#111214` / `#181a1d` / `#2db87d`).
-- **Elevation:** Single declaration via 1px hairline borders (`--border`), reserving soft shadow (`--shadow-md`) exclusively for floating overlays (loupe frame, working pill, drag overlay, toast).
+Skissa is a local image compressor for people shipping UI, stills and animations. The first screen is an operable Italian toy press, not a landing page. Feed it an image and the same space becomes a proofing canvas. The press can be loud; the pixels being inspected must stay true.
 
-## Typography
-- **UI:** System humanist sans (`-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif`), fixed rem/px scale (`12px` metadata, `13–14px` UI, `20px` empty-state heading, tracking floor `-0.025em`).
-- **Measurements:** `ui-monospace` with `font-variant-numeric: tabular-nums` exclusively for byte sizes, dimensions, percentages, and timings. Minimum functional text size: `11px`.
+## Print vocabulary
 
-## Motion & Touch Grammar (Emil Kowalski / Mobile-Native)
-- **Curves:** `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)` for press/enter/exit; `--ease-in-out: cubic-bezier(0.77, 0, 0.175, 1)` for on-screen segmented indicator movement.
-- **Segmented Controls:** Synced `clip-path` active-copy overlay (`220ms var(--ease-in-out)`) so background and text color transition as one surface.
-- **Split-Wipe Loupe:** Direct `clip-path: inset(0 0 0 X%)` tracked 1:1 via Pointer Capture (`setPointerCapture`) with multi-touch guard, zero drag transition, and keyboard `←`/`→` support.
-- **Mobile-Native Layer:** `100dvh` app shell, `viewport-fit=cover` + `env(safe-area-inset-*)`, `overscroll-behavior: none`, `-webkit-tap-highlight-color: transparent` paired with `scale(0.97)` `:active` press states, hover effects strictly gated under `@media (hover: hover) and (pointer: fine)`, and `prefers-reduced-motion: reduce` fallbacks.
+- **Daylight:** lavender stock `#e8dfff`, cream controls `#fffcf2`, plum ink `#211637` and a purple press bed `#623aed`. **After hours:** aubergine stock `#211737`, violet controls `#352555`, light ink `#fff9eb`, press bed `#5330dc`. Start from the system theme, remember an explicit choice and match the browser chrome.
+- **Working inks:** lime `#ccff59` for primary actions and the wipe handle, melon `#ff9ec7` for mode, mango `#ffdc46` for effort, mint `#72edcc` for output. Reuse those three plates in the sample strip. Pair savings with a signed percentage and a meter; growth gets a plus sign and melon, never a success color.
+- **Lettering:** self-hosted Lilita One 400 for the tilted wordmark, drop invitation and section headings. Figtree variable 500–900 for controls, names, copy and tabular measurements. Latin and Latin Extended WOFF2 files and OFL licenses live in `public/fonts/`. Prefer 14–17px controls and copy; reserve smaller text for compact measurements.
+- **Marks:** `public/mark.svg` is the miniature press and favicon. The full press in `public/index.html` uses a geometric yellow face, pink jaws, registration stripes, halftones and four-point glints. Keep the 2–3px keyline, 16px outer corners and rounded SVG strokes. Photographic substitutes, emoji, badges pretending to be status and ornamental gradients do not belong.
+
+## Operation
+
+The desktop spread pairs the bed with a 350–392px settings column. At 820px and below, the empty stage leads into three real sample prints, then settings. With images loaded, the queue follows the comparison before settings on mobile. Keep safe-area padding, a 100dvh minimum height, native zoom, 44px touch targets and visible keyboard focus.
+
+The file picker, full-window drop (including folders), clipboard and bundled sample buttons feed the same worker pool. All settings apply immediately to the batch from its originals; reset restores UI Smart, Fast, Same and preserved profiles. Retire obsolete work rather than displaying stale outputs. Show real elapsed time while running, never a simulated progress percentage. Keep result downloads independent of animation; only completed files belong in a ZIP.
+
+## Motion and comparison
+
+- The press is the single expressive moment. Eyes track a fine pointer, the top jaw closes and the face widens during compression. Release with the actual byte change. A brief ink burst belongs only to a positive saving.
+- `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)` drives 140ms press feedback (`scale(.97)`), 240ms jaws and 260ms savings meters. `--ease-in-out: cubic-bezier(0.77, 0, 0.175, 1)` moves the profile switch. Hover requires both hover capability and a fine pointer. Reduced motion keeps the labels, color states and direct manipulation without animated movement.
+- Clip both layers at the same coordinate so transparency never leaks between versions. Capture one pointer, track without easing and cancel safely. Drag anywhere in Fit; at 100% and 200%, drag the image to pan and the handle to wipe. Checker, white, dark and vivid pink are inspection surfaces, independent of the app theme.
+- Left/right nudge by 2 percentage points, Shift by 10, Home/End reach the edges on the focused slider. Hold Space or the eye button for the original; release restores the exact split. Preserve native keyboard interaction on form controls.
