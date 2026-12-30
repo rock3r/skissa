@@ -1,0 +1,352 @@
+namespace skissa_png
+
+pub struct RawChunk {
+    pub tag: [u8; 4],
+    pub data: Vec<u8>,
+}
+
+pub struct DecodedPng {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
+    pub color_chunks: Vec<RawChunk>,
+}
+
+pub struct DecodedPng16 {
+    pub w: u32,
+    pub h: u32,
+    pub color: image.ColorType,
+    pub samples: Vec<u16>,
+    pub color_chunks: Vec<RawChunk>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PngHeaderInfo {
+    pub w: u32,
+    pub h: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub is_apng: bool,
+}
+
+pub enum PngOptError {
+    DecodeFailed { msg: str },
+    InvalidDimensions,
+    UnsupportedApng,
+}
+
+priv fn tag_eq(a: [u8; 4], b: [u8]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn is_color_chunk(tag: [u8; 4]) -> bool {
+    tag_eq(tag, b"iCCP")
+        || tag_eq(tag, b"sRGB")
+        || tag_eq(tag, b"gAMA")
+        || tag_eq(tag, b"cHRM")
+}
+
+priv fn is_essential_chunk(tag: [u8; 4], keep_color_chunks: bool) -> bool {
+    tag_eq(tag, b"IHDR")
+        || tag_eq(tag, b"PLTE")
+        || tag_eq(tag, b"tRNS")
+        || tag_eq(tag, b"acTL")
+        || tag_eq(tag, b"fcTL")
+        || tag_eq(tag, b"fdAT")
+        || tag_eq(tag, b"IDAT")
+        || tag_eq(tag, b"IEND")
+        || (keep_color_chunks && is_color_chunk(tag))
+}
+
+/// Strip ancillary chunks while keeping original compressed IDAT/fdAT streams verbatim,
+/// merging multiple consecutive IDAT chunks into one to save 12 bytes per split.
+pub fn strip_ancillary_preserve_idat(data: [u8], keep_color_chunks: bool) -> Vec<u8> {
+    if data.len() < 33u64 {
+        return data.to_vec()
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..8u64 {
+        out.push(data[i])
+    }
+    let idat_acc: Vec<u8> = []
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = read_u32_be(data, pos).to_u64()
+        let next = pos + 12u64 + len
+        if next > data.len() {
+            return data.to_vec()
+        }
+        let tag: [u8; 4] = [data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64]]
+        let body = data[pos + 8u64..pos + 8u64 + len]
+        if tag_eq(tag, b"IDAT") {
+            for k in 0..body.len() {
+                idat_acc.push(body[k])
+            }
+        } else {
+            if idat_acc.len() > 0u64 {
+                write_chunk(mut out, b"IDAT", idat_acc.view_of())
+                idat_acc.clear()
+            }
+            if is_essential_chunk(tag, keep_color_chunks) {
+                write_chunk(mut out, tag, body)
+            }
+        }
+        if tag_eq(tag, b"IEND") {
+            break
+        }
+        pos = next
+    }
+    if out.len() < data.len() { out } else { data.to_vec() }
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24u32)
+        | (data[at + 1u64].to_u32() << 16u32)
+        | (data[at + 2u64].to_u32() << 8u32)
+        | data[at + 3u64].to_u32()
+}
+
+pub fn probe_png_header(data: [u8]) -> PngHeaderInfo fails { PngOptError } {
+    if data.len() < 33u64 {
+        fail PngOptError.DecodeFailed { msg: "file too short for PNG" }
+    }
+    if data[0u64] != 137u8 || data[1u64] != 80u8 || data[2u64] != 78u8 || data[3u64] != 71u8 {
+        fail PngOptError.DecodeFailed { msg: "invalid PNG signature" }
+    }
+    let w = read_u32_be(data, 16u64)
+    let h = read_u32_be(data, 20u64)
+    if w == 0u32 || h == 0u32 {
+        fail PngOptError.InvalidDimensions
+    }
+    let bit_depth = data[24u64]
+    let color_type = data[25u64]
+    let is_apng = false
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = read_u32_be(data, pos).to_u64()
+        let next = pos + 12u64 + len
+        if next > data.len() {
+            break
+        }
+        let tag: [u8; 4] = [data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64]]
+        if tag_eq(tag, b"acTL") {
+            is_apng = true
+        }
+        if tag_eq(tag, b"IEND") {
+            break
+        }
+        pos = next
+    }
+    PngHeaderInfo { w, h, bit_depth, color_type, is_apng }
+}
+
+pub fn extract_color_chunks(data: [u8]) -> Vec<RawChunk> {
+    let chunks: Vec<RawChunk> = []
+    if data.len() < 8u64 {
+        return chunks
+    }
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = read_u32_be(data, pos).to_u64()
+        let next = pos + 12u64 + len
+        if next > data.len() {
+            break
+        }
+        let tag: [u8; 4] = [data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64]]
+        if is_color_chunk(tag) {
+            let body = data[pos + 8u64..pos + 8u64 + len].to_vec()
+            chunks.push(RawChunk { tag, data: move body })
+        }
+        if tag_eq(tag, b"IEND") {
+            break
+        }
+        pos = next
+    }
+    chunks
+}
+
+pub fn decode_png_rgba(data: [u8]) -> DecodedPng fails { PngOptError } {
+    let caps = image.Caps {}
+    let img = image.png_decode(data, caps, .Libpng) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "image.png_decode failed" }
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        fail PngOptError.InvalidDimensions
+    }
+    let color_chunks = extract_color_chunks(data)
+    DecodedPng {
+        w: img.w,
+        h: img.h,
+        pixels: move img.pixels,
+        color_chunks: move color_chunks,
+    }
+}
+
+pub fn decode_png_16(data: [u8]) -> DecodedPng16 fails { PngOptError } {
+    let caps = image.Caps {}
+    let img = image.png_decode_16(data, caps) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "image.png_decode_16 failed" }
+    }
+    if img.width == 0u32 || img.height == 0u32 {
+        fail PngOptError.InvalidDimensions
+    }
+    let color_chunks = extract_color_chunks(data)
+    DecodedPng16 {
+        w: img.width,
+        h: img.height,
+        color: img.color,
+        samples: move img.samples,
+        color_chunks: move color_chunks,
+    }
+}
+
+/// Check if a 16-bit image can be losslessly reduced to 8-bit (every sample has hi == lo, i.e. s % 257 == 0).
+pub fn is_16bit_reducible_to_8(samples: [u16]) -> bool {
+    for i in 0..samples.len() {
+        let s = samples[i]
+        if (s >> 8u16) != (s & 255u16) {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert a 16-bit DecodedPng16 whose samples satisfy hi == lo into 8-bit RGBA pixels.
+pub fn expand_16bit_to_rgba8(img: DecodedPng16) -> Vec<u8> {
+    let npix = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(npix * 4u64)
+    match img.color {
+        .Gray => {
+            for i in 0..npix {
+                let v = (img.samples[i] >> 8u16).to_u8()
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(255u8)
+            }
+        }
+        .GrayAlpha => {
+            for i in 0..npix {
+                let v = (img.samples[i * 2u64] >> 8u16).to_u8()
+                let a = (img.samples[i * 2u64 + 1u64] >> 8u16).to_u8()
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(a)
+            }
+        }
+        .Rgb => {
+            for i in 0..npix {
+                let base = i * 3u64
+                out.push((img.samples[base] >> 8u16).to_u8())
+                out.push((img.samples[base + 1u64] >> 8u16).to_u8())
+                out.push((img.samples[base + 2u64] >> 8u16).to_u8())
+                out.push(255u8)
+            }
+        }
+        .Rgba => {
+            for i in 0..npix {
+                let base = i * 4u64
+                out.push((img.samples[base] >> 8u16).to_u8())
+                out.push((img.samples[base + 1u64] >> 8u16).to_u8())
+                out.push((img.samples[base + 2u64] >> 8u16).to_u8())
+                out.push((img.samples[base + 3u64] >> 8u16).to_u8())
+            }
+        }
+    }
+    out
+}
+
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+pub fn write_chunk(mut out: Vec<u8>, tag: [u8], body: [u8]) {
+    push_u32_be(mut out, body.len().to_u32())
+    let crc_start = out.len()
+    out.push(tag[0])
+    out.push(tag[1])
+    out.push(tag[2])
+    out.push(tag[3])
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    push_u32_be(mut out, crc)
+}
+
+pub fn assemble_png(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    palette_rgb: [u8],
+    trns: [u8],
+    idat_zlib: [u8],
+    color_chunks: [RawChunk],
+    keep_color_chunks: bool,
+) -> Vec<u8> {
+    let est = idat_zlib.len() + palette_rgb.len() + trns.len() + 128u64
+    let out: Vec<u8> = Vec.with_capacity(est)
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_u32_be(mut ihdr, w)
+    push_u32_be(mut ihdr, h)
+    ihdr.push(bit_depth)
+    ihdr.push(color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    write_chunk(mut out, b"IHDR", ihdr.view_of())
+
+    if keep_color_chunks {
+        for i in 0..color_chunks.len() {
+            write_chunk(mut out, color_chunks[i].tag, color_chunks[i].data.view_of())
+        }
+    }
+
+    if palette_rgb.len() > 0u64 {
+        write_chunk(mut out, b"PLTE", palette_rgb)
+    }
+    if trns.len() > 0u64 {
+        write_chunk(mut out, b"tRNS", trns)
+    }
+
+    write_chunk(mut out, b"IDAT", idat_zlib)
+    write_chunk(mut out, b"IEND", [])
+    out
+}
+
+/// Pack 1-byte-per-pixel index/gray rows into sub-8-bit (1, 2, or 4 bpp) PNG scanline bytes.
+pub fn pack_subbyte_rows(samples: [u8], w: u64, h: u64, bit_depth: u8) -> (Vec<u8>, u64) {
+    if bit_depth == 8u8 {
+        return (samples.to_vec(), w)
+    }
+    let ppb: u64 = 8u64 / bit_depth.to_u64()
+    let row_bytes = (w + ppb - 1u64) / ppb
+    let packed: Vec<u8> = Vec.filled(row_bytes * h, 0u8)
+    let mask: u8 = ((1u32 << bit_depth.to_u32()) - 1u32).to_u8()
+    for y in 0..h {
+        let src_row = y * w
+        let dst_row = y * row_bytes
+        for x in 0..w {
+            let byte_i = x / ppb
+            let slot = ppb - 1u64 - (x % ppb)
+            let shift = (slot * bit_depth.to_u64()).to_u8()
+            let val = (samples[src_row + x] & mask) << shift
+            packed[dst_row + byte_i] = packed[dst_row + byte_i] | val
+        }
+    }
+    (packed, row_bytes)
+}

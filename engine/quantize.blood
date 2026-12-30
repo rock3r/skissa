@@ -1,0 +1,724 @@
+namespace skissa_png
+
+@derive(Copy, Eq, Show)
+pub struct AutoIndexConfig {
+    pub max_global_rmse: f64,
+    pub max_worst_block_de: f64,
+    pub max_p999_de: f64,
+    pub min_savings_ratio: f64, // e.g. 0.15 = must save at least 15% vs lossless
+    pub dither_strength: f64,   // e.g. 0.55 on non-flat pixels, 0.0 on flat
+}
+
+pub fn default_auto_index_config() -> AutoIndexConfig {
+    // Visually-indistinguishable UI-safe defaults in Oklab ΔE units:
+    // Accepts UI screenshots/diagrams/icons (typically rmse 0.001..0.005) while
+    // cleanly rejecting continuous-tone photos & smooth 3D gradients (typically rmse >= 0.008).
+    AutoIndexConfig {
+        max_global_rmse: 0.007,
+        max_worst_block_de: 0.042,
+        max_p999_de: 0.048,
+        min_savings_ratio: 0.15,
+        dither_strength: 0.50,
+    }
+}
+
+pub fn aggressive_auto_index_config() -> AutoIndexConfig {
+    // Lossy photo/illustration preset comparable to pngquant --quality=70-95
+    AutoIndexConfig {
+        max_global_rmse: 0.015,
+        max_worst_block_de: 0.065,
+        max_p999_de: 0.075,
+        min_savings_ratio: 0.15,
+        dither_strength: 0.65,
+    }
+}
+
+priv struct HistEntry {
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    lab: OklabA,
+    weight: u64,
+    rgba: u32,
+}
+
+priv struct ColorBox {
+    start: u64,
+    end: u64,
+    err_score: f64,
+    split_axis: u8,
+}
+
+/// Mark pixels whose 4-neighbors have the exact same RGBA color (flat UI regions).
+pub fn detect_flat_mask(pixels: [u8], w: u64, h: u64) -> Vec<bool> {
+    let npix = w * h
+    let flat: Vec<bool> = Vec.filled(npix, false)
+    if w < 3u64 || h < 3u64 {
+        return flat
+    }
+    for y in 1..h - 1u64 {
+        let row = y * w
+        for x in 1..w - 1u64 {
+            let i = row + x
+            let p = i * 4u64
+            let c = pack_rgba(pixels[p], pixels[p + 1u64], pixels[p + 2u64], pixels[p + 3u64])
+            let pl = (i - 1u64) * 4u64
+            let pr = (i + 1u64) * 4u64
+            let pu = (i - w) * 4u64
+            let pd = (i + w) * 4u64
+            let cl = pack_rgba(pixels[pl], pixels[pl + 1u64], pixels[pl + 2u64], pixels[pl + 3u64])
+            let cr = pack_rgba(pixels[pr], pixels[pr + 1u64], pixels[pr + 2u64], pixels[pr + 3u64])
+            let cu = pack_rgba(pixels[pu], pixels[pu + 1u64], pixels[pu + 2u64], pixels[pu + 3u64])
+            let cd = pack_rgba(pixels[pd], pixels[pd + 1u64], pixels[pd + 2u64], pixels[pd + 3u64])
+            if c == cl && c == cr && c == cu && c == cd {
+                flat[i] = true
+            }
+        }
+    }
+    flat
+}
+
+priv fn axis_val(lab: OklabA, axis: u8) -> f64 {
+    if axis == 0u8 {
+        lab.l
+    } else if axis == 1u8 {
+        lab.a
+    } else if axis == 2u8 {
+        lab.b
+    } else {
+        lab.alpha
+    }
+}
+
+priv fn compute_box_stats(entries: [HistEntry], start: u64, end: u64) -> ColorBox {
+    let w_sum: f64 = 0.0
+    let ml: f64 = 0.0
+    let ma: f64 = 0.0
+    let mb: f64 = 0.0
+    let mal: f64 = 0.0
+    for i in start..end {
+        let wf = entries[i].weight.to_f64()
+        w_sum += wf
+        ml += entries[i].lab.l * wf
+        ma += entries[i].lab.a * wf
+        mb += entries[i].lab.b * wf
+        mal += entries[i].lab.alpha * wf
+    }
+    if w_sum <= 0.0 || end <= start + 1u64 {
+        return ColorBox { start, end, err_score: 0.0, split_axis: 0u8 }
+    }
+    ml /= w_sum
+    ma /= w_sum
+    mb /= w_sum
+    mal /= w_sum
+
+    let vl: f64 = 0.0
+    let va: f64 = 0.0
+    let vb: f64 = 0.0
+    let val: f64 = 0.0
+    for i in start..end {
+        let wf = entries[i].weight.to_f64()
+        let dl = entries[i].lab.l - ml
+        let da = entries[i].lab.a - ma
+        let db = entries[i].lab.b - mb
+        let dal = entries[i].lab.alpha - mal
+        vl += dl * dl * wf
+        va += da * da * wf
+        vb += db * db * wf
+        val += dal * dal * wf
+    }
+
+    let best_axis: u8 = 0u8
+    let best_v = vl
+    if va > best_v { best_v = va; best_axis = 1u8 }
+    if vb > best_v { best_v = vb; best_axis = 2u8 }
+    if val > best_v { best_v = val; best_axis = 3u8 }
+
+    ColorBox {
+        start,
+        end,
+        err_score: vl + va + vb + val,
+        split_axis: best_axis,
+    }
+}
+
+priv fn sort_entries_by_axis(mut entries: Vec<HistEntry>, start: u64, end: u64, axis: u8) {
+    // Iterative quicksort on entries[start..end]
+    if end <= start + 1u64 {
+        return
+    }
+    let stack_lo: Vec<u64> = [start]
+    let stack_hi: Vec<u64> = [end - 1u64]
+    while stack_lo.len() > 0u64 {
+        let lo = stack_lo.pop() catch { _ => 0u64 }
+        let hi = stack_hi.pop() catch { _ => 0u64 }
+        if lo >= hi {
+            continue
+        }
+        // Small slice insertion sort
+        if hi - lo <= 16u64 {
+            for i in lo + 1u64..hi + 1u64 {
+                let key = entries[i]
+                let kv = axis_val(key.lab, axis)
+                let j = i
+                while j > lo && axis_val(entries[j - 1u64].lab, axis) > kv {
+                    entries[j] = entries[j - 1u64]
+                    j -= 1u64
+                }
+                entries[j] = key
+            }
+            continue
+        }
+        let mid = lo + ((hi - lo) >> 1u64)
+        let pivot = axis_val(entries[mid].lab, axis)
+        let i = lo
+        let j = hi
+        while true {
+            while axis_val(entries[i].lab, axis) < pivot {
+                i += 1u64
+            }
+            while axis_val(entries[j].lab, axis) > pivot {
+                j -= 1u64
+            }
+            if i >= j {
+                break
+            }
+            let tmp = entries[i]
+            entries[i] = entries[j]
+            entries[j] = tmp
+            i += 1u64
+            j -= 1u64
+        }
+        if j > lo {
+            stack_lo.push(lo)
+            stack_hi.push(j)
+        }
+        if j + 1u64 < hi {
+            stack_lo.push(j + 1u64)
+            stack_hi.push(hi)
+        }
+    }
+}
+
+priv fn box_centroid_rgba(entries: [HistEntry], start: u64, end: u64) -> u32 {
+    let w_sum: f64 = 0.0
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    let sa: f64 = 0.0
+    for i in start..end {
+        let wf = entries[i].weight.to_f64()
+        w_sum += wf
+        sr += entries[i].r * wf
+        sg += entries[i].g * wf
+        sb += entries[i].b * wf
+        sa += entries[i].a * wf
+    }
+    if w_sum <= 0.0 {
+        return 0u32
+    }
+    let r = std.f64.clamp(sr / w_sum + 0.5, 0.0, 255.0).to_u64().to_u8()
+    let g = std.f64.clamp(sg / w_sum + 0.5, 0.0, 255.0).to_u64().to_u8()
+    let b = std.f64.clamp(sb / w_sum + 0.5, 0.0, 255.0).to_u64().to_u8()
+    let a = std.f64.clamp(sa / w_sum + 0.5, 0.0, 255.0).to_u64().to_u8()
+    if a == 0u8 { 0u32 } else { pack_rgba(r, g, b, a) }
+}
+
+/// Build a UI-aware palette of up to `target_colors` entries:
+/// 1. Pins dominant flat-region colors verbatim so backgrounds/buttons/text never drift.
+/// 2. Runs 4D OklabA weighted variance-splitting + K-Means refinement for remaining colors.
+pub fn build_ui_palette(
+    pixels: [u8],
+    flat_mask: [bool],
+    w: u64,
+    h: u64,
+    target_colors: u64,
+    lut: [f64],
+) -> Vec<u32> {
+    let npix = w * h
+
+    // 1. Count flat-region colors to pin exact UI fills
+    let flat_counts: Map<u32, u64> = Map.new()
+    for i in 0..npix {
+        if flat_mask[i] {
+            let p = i * 4u64
+            let a = pixels[p + 3u64]
+            let c = if a == 0u8 { 0u32 } else { pack_rgba(pixels[p], pixels[p + 1u64], pixels[p + 2u64], a) }
+            let cur = flat_counts.lookup(c) ?? 0u64
+            flat_counts.insert(c, cur + 1u64)
+        }
+    }
+
+    // Collect flat colors above threshold (>= 0.1% of image or >= 48 flat pixels)
+    let min_flat_px = if npix / 1000u64 > 48u64 { npix / 1000u64 } else { 48u64 }
+    let flat_colors: Vec<u32> = []
+    let flat_wts: Vec<u64> = []
+    let fkeys = flat_counts.keys_view()
+    for i in 0..fkeys.len() {
+        let c = fkeys[i]
+        let cnt = flat_counts.lookup(c) ?? 0u64
+        if cnt >= min_flat_px {
+            flat_colors.push(c)
+            flat_wts.push(cnt)
+        }
+    }
+    // Sort pinned candidates descending by flat pixel count
+    for i in 1..flat_colors.len() {
+        let kc = flat_colors[i]
+        let kw = flat_wts[i]
+        let j = i
+        while j > 0u64 && flat_wts[j - 1u64] < kw {
+            flat_colors[j] = flat_colors[j - 1u64]
+            flat_wts[j] = flat_wts[j - 1u64]
+            j -= 1u64
+        }
+        flat_colors[j] = kc
+        flat_wts[j] = kw
+    }
+
+    let max_pinned = if target_colors >= 32u64 { target_colors / 2u64 } else { target_colors / 3u64 }
+    let n_pinned = if flat_colors.len() < max_pinned { flat_colors.len() } else { max_pinned }
+    let pinned_set: Set<u32> = Set.new()
+    let palette: Vec<u32> = Vec.with_capacity(target_colors)
+    for i in 0..n_pinned {
+        let c = flat_colors[i]
+        palette.push(c)
+        let _ = pinned_set.insert(c)
+    }
+
+    let remaining_slots = target_colors - palette.len()
+    if remaining_slots == 0u64 {
+        return palette
+    }
+
+    // 2. Build weighted histogram of all non-pinned pixels (quantized slightly to 5/6-bit if huge,
+    //    or exact RGBA when unique count stays compact; using 6-bit RGB + 5-bit A bucket -> <= 20k buckets fast).
+    //    We accumulate exact RGB+A sums per bucket so centroids remain exact!
+    let bucket_idx: Map<u32, u64> = Map.new()
+    let sum_r: Vec<u64> = []
+    let sum_g: Vec<u64> = []
+    let sum_b: Vec<u64> = []
+    let sum_a: Vec<u64> = []
+    let b_cnt: Vec<u64> = []
+
+    for i in 0..npix {
+        let p = i * 4u64
+        let a = pixels[p + 3u64]
+        let r = if a == 0u8 { 0u8 } else { pixels[p] }
+        let g = if a == 0u8 { 0u8 } else { pixels[p + 1u64] }
+        let b = if a == 0u8 { 0u8 } else { pixels[p + 2u64] }
+        let exact = if a == 0u8 { 0u32 } else { pack_rgba(r, g, b, a) }
+        if pinned_set.contains(exact) {
+            continue
+        }
+        // 6-bit R, 6-bit G, 6-bit B, 5-bit A bucket key (exact enough for <0.004 Oklab, super fast!)
+        let key: u32 = ((r.to_u32() >> 2u32) << 17u32)
+            | ((g.to_u32() >> 2u32) << 11u32)
+            | ((b.to_u32() >> 2u32) << 5u32)
+            | (a.to_u32() >> 3u32)
+        // Boost non-flat edge/accent pixels slightly so tiny colorful UI icons/avatars aren't starved
+        let w_inc: u64 = if flat_mask[i] { 1u64 } else { 2u64 }
+        if bucket_idx.lookup(key) is .Some(bi) {
+            sum_r[bi] = sum_r[bi] + r.to_u64() * w_inc
+            sum_g[bi] = sum_g[bi] + g.to_u64() * w_inc
+            sum_b[bi] = sum_b[bi] + b.to_u64() * w_inc
+            sum_a[bi] = sum_a[bi] + a.to_u64() * w_inc
+            b_cnt[bi] = b_cnt[bi] + w_inc
+        } else {
+            let bi = b_cnt.len()
+            bucket_idx.insert(key, bi)
+            sum_r.push(r.to_u64() * w_inc)
+            sum_g.push(g.to_u64() * w_inc)
+            sum_b.push(b.to_u64() * w_inc)
+            sum_a.push(a.to_u64() * w_inc)
+            b_cnt.push(w_inc)
+        }
+    }
+
+    let nb = b_cnt.len()
+    if nb == 0u64 {
+        return palette
+    }
+
+    let entries: Vec<HistEntry> = Vec.with_capacity(nb)
+    for i in 0..nb {
+        let wf = b_cnt[i].to_f64()
+        let rf = sum_r[i].to_f64() / wf
+        let gf = sum_g[i].to_f64() / wf
+        let bf = sum_b[i].to_f64() / wf
+        let af = sum_a[i].to_f64() / wf
+        let ru = std.f64.clamp(rf + 0.5, 0.0, 255.0).to_u64().to_u8()
+        let gu = std.f64.clamp(gf + 0.5, 0.0, 255.0).to_u64().to_u8()
+        let bu = std.f64.clamp(bf + 0.5, 0.0, 255.0).to_u64().to_u8()
+        let au = std.f64.clamp(af + 0.5, 0.0, 255.0).to_u64().to_u8()
+        let lab = rgba_to_oklaba(ru, gu, bu, au, lut)
+        entries.push(HistEntry {
+            r: rf,
+            g: gf,
+            b: bf,
+            a: af,
+            lab,
+            weight: b_cnt[i],
+            rgba: if au == 0u8 { 0u32 } else { pack_rgba(ru, gu, bu, au) },
+        })
+    }
+
+    // If remaining unique buckets already fit in remaining_slots, take them all directly!
+    if nb <= remaining_slots {
+        for i in 0..nb {
+            let c = entries[i].rgba
+            if !pinned_set.contains(c) {
+                palette.push(c)
+                let _ = pinned_set.insert(c)
+            }
+        }
+        return palette
+    }
+
+    // 3. Weighted variance-splitting median-cut in 4D OklabA
+    let boxes: Vec<ColorBox> = [compute_box_stats(entries.view_of(), 0u64, nb)]
+    while boxes.len() < remaining_slots {
+        // Pick box with largest total weighted squared error
+        let best_bi: i64 = -1i64
+        let best_err: f64 = 0.0
+        for bi in 0..boxes.len() {
+            if boxes[bi].end - boxes[bi].start >= 2u64 && boxes[bi].err_score > best_err {
+                best_err = boxes[bi].err_score
+                best_bi = bi.to_i64()
+            }
+        }
+        if best_bi < 0i64 {
+            break
+        }
+        let bi = best_bi.to_u64()
+        let bx = boxes[bi]
+        sort_entries_by_axis(mut entries, bx.start, bx.end, bx.split_axis)
+
+        // Split at the weighted mean along split_axis (minimizes sum of child variances better than median!)
+        let w_sum: f64 = 0.0
+        let v_sum: f64 = 0.0
+        for i in bx.start..bx.end {
+            let wf = entries[i].weight.to_f64()
+            w_sum += wf
+            v_sum += axis_val(entries[i].lab, bx.split_axis) * wf
+        }
+        let mean_v = v_sum / w_sum
+        let split_at = bx.start + 1u64
+        while split_at + 1u64 < bx.end && axis_val(entries[split_at].lab, bx.split_axis) < mean_v {
+            split_at += 1u64
+        }
+
+        boxes[bi] = compute_box_stats(entries.view_of(), bx.start, split_at)
+        boxes.push(compute_box_stats(entries.view_of(), split_at, bx.end))
+    }
+
+    // Collect initial K-Means centroids (pinned colors stay fixed at 0..n_pinned)
+    let km_labs: Vec<OklabA> = Vec.with_capacity(n_pinned + boxes.len())
+    let km_rgba: Vec<u32> = Vec.with_capacity(n_pinned + boxes.len())
+    for i in 0..n_pinned {
+        let c = palette[i]
+        km_rgba.push(c)
+        km_labs.push(rgba_to_oklaba(unpack_r(c), unpack_g(c), unpack_b(c), unpack_a(c), lut))
+    }
+    for bi in 0..boxes.len() {
+        let c = box_centroid_rgba(entries.view_of(), boxes[bi].start, boxes[bi].end)
+        km_rgba.push(c)
+        km_labs.push(rgba_to_oklaba(unpack_r(c), unpack_g(c), unpack_b(c), unpack_a(c), lut))
+    }
+
+    // 4. 5 iterations of weighted K-Means refinement in OklabA (pinned 0..n_pinned remain locked)
+    let k_tot = km_labs.len()
+    let acc_r: Vec<f64> = Vec.filled(k_tot, 0.0)
+    let acc_g: Vec<f64> = Vec.filled(k_tot, 0.0)
+    let acc_b: Vec<f64> = Vec.filled(k_tot, 0.0)
+    let acc_a: Vec<f64> = Vec.filled(k_tot, 0.0)
+    let acc_w: Vec<f64> = Vec.filled(k_tot, 0.0)
+
+    for _ in 0..5u64 {
+        for j in 0..k_tot {
+            acc_r[j] = 0.0
+            acc_g[j] = 0.0
+            acc_b[j] = 0.0
+            acc_a[j] = 0.0
+            acc_w[j] = 0.0
+        }
+        for i in 0..nb {
+            let p = entries[i].lab
+            let best_j: u64 = 0u64
+            let best_d: f64 = std.f64.INFINITY
+            for j in 0..k_tot {
+                let d = oklaba_dist_sq(p, km_labs[j])
+                if d < best_d {
+                    best_d = d
+                    best_j = j
+                }
+            }
+            let wf = entries[i].weight.to_f64()
+            acc_r[best_j] = acc_r[best_j] + entries[i].r * wf
+            acc_g[best_j] = acc_g[best_j] + entries[i].g * wf
+            acc_b[best_j] = acc_b[best_j] + entries[i].b * wf
+            acc_a[best_j] = acc_a[best_j] + entries[i].a * wf
+            acc_w[best_j] = acc_w[best_j] + wf
+        }
+        for j in n_pinned..k_tot {
+            if acc_w[j] > 0.0 {
+                let ru = std.f64.clamp(acc_r[j] / acc_w[j] + 0.5, 0.0, 255.0).to_u64().to_u8()
+                let gu = std.f64.clamp(acc_g[j] / acc_w[j] + 0.5, 0.0, 255.0).to_u64().to_u8()
+                let bu = std.f64.clamp(acc_b[j] / acc_w[j] + 0.5, 0.0, 255.0).to_u64().to_u8()
+                let au = std.f64.clamp(acc_a[j] / acc_w[j] + 0.5, 0.0, 255.0).to_u64().to_u8()
+                let c = if au == 0u8 { 0u32 } else { pack_rgba(ru, gu, bu, au) }
+                km_rgba[j] = c
+                km_labs[j] = rgba_to_oklaba(ru, gu, bu, au, lut)
+            }
+        }
+    }
+
+    // Deduplicate final palette
+    let final_pal: Vec<u32> = Vec.with_capacity(k_tot)
+    let seen: Set<u32> = Set.new()
+    for j in 0..k_tot {
+        let c = km_rgba[j]
+        if !seen.contains(c) {
+            let _ = seen.insert(c)
+            final_pal.push(c)
+        }
+    }
+    final_pal
+}
+
+priv fn nearest_palette_index(
+    r: u8, g: u8, b: u8, a: u8,
+    pal_labs: [OklabA],
+    lut: [f64],
+) -> u8 {
+    let p = rgba_to_oklaba(r, g, b, a, lut)
+    let best_i: u64 = 0u64
+    let best_d: f64 = std.f64.INFINITY
+    for j in 0..pal_labs.len() {
+        let d = oklaba_dist_sq(p, pal_labs[j])
+        if d < best_d {
+            best_d = d
+            best_i = j
+        }
+    }
+    best_i.to_u8()
+}
+
+/// Map RGBA pixels to `palette` with UI-aware selective dithering:
+/// - Flat regions get 0 dithering (exact nearest, zero speckle, clean DEFLATE)
+/// - Non-flat regions get clamped serpentine Floyd-Steinberg scaled by `dither_strength`
+pub fn map_pixels_selective_dither(
+    pixels: [u8],
+    flat_mask: [bool],
+    w: u64,
+    h: u64,
+    palette: [u32],
+    dither_strength: f64,
+    lut: [f64],
+) -> IndexedImage {
+    let k = palette.len()
+    let pal_labs: Vec<OklabA> = Vec.with_capacity(k)
+    let exact_map: Map<u32, u8> = Map.new()
+    for i in 0..k {
+        let c = palette[i]
+        pal_labs.push(rgba_to_oklaba(unpack_r(c), unpack_g(c), unpack_b(c), unpack_a(c), lut))
+        exact_map.insert(c, i.to_u8())
+    }
+
+    // Cache nearest lookup by exact RGBA to make UI images blazing fast!
+    let nn_cache: Map<u32, u8> = Map.new()
+
+    let indices: Vec<u8> = Vec.filled(w * h, 0u8)
+    // Two-row error buffers (r, g, b, a)
+    let cur_er: Vec<f64> = Vec.filled(w, 0.0)
+    let cur_eg: Vec<f64> = Vec.filled(w, 0.0)
+    let cur_eb: Vec<f64> = Vec.filled(w, 0.0)
+    let cur_ea: Vec<f64> = Vec.filled(w, 0.0)
+    let nxt_er: Vec<f64> = Vec.filled(w, 0.0)
+    let nxt_eg: Vec<f64> = Vec.filled(w, 0.0)
+    let nxt_eb: Vec<f64> = Vec.filled(w, 0.0)
+    let nxt_ea: Vec<f64> = Vec.filled(w, 0.0)
+
+    for y in 0..h {
+        for x in 0..w {
+            nxt_er[x] = 0.0
+            nxt_eg[x] = 0.0
+            nxt_eb[x] = 0.0
+            nxt_ea[x] = 0.0
+        }
+        let ltr = (y & 1u64) == 0u64
+        for step in 0..w {
+            let x = if ltr { step } else { w - 1u64 - step }
+            let pi = y * w + x
+            let base = pi * 4u64
+            let r0 = pixels[base]
+            let g0 = pixels[base + 1u64]
+            let b0 = pixels[base + 2u64]
+            let a0 = pixels[base + 3u64]
+
+            let is_flat = flat_mask[pi]
+            let exact_c = if a0 == 0u8 { 0u32 } else { pack_rgba(r0, g0, b0, a0) }
+
+            if is_flat || dither_strength <= 0.0 || a0 == 0u8 {
+                let idx = if exact_map.lookup(exact_c) is .Some(ei) {
+                    ei
+                } else if nn_cache.lookup(exact_c) is .Some(ci) {
+                    ci
+                } else {
+                    let ni = nearest_palette_index(r0, g0, b0, a0, pal_labs.view_of(), lut)
+                    nn_cache.insert(exact_c, ni)
+                    ni
+                }
+                indices[pi] = idx
+                continue
+            }
+
+            // Apply clamped accumulated error on non-flat pixels
+            let tr = std.f64.clamp(r0.to_f64() + cur_er[x], 0.0, 255.0)
+            let tg = std.f64.clamp(g0.to_f64() + cur_eg[x], 0.0, 255.0)
+            let tb = std.f64.clamp(b0.to_f64() + cur_eb[x], 0.0, 255.0)
+            let ta = std.f64.clamp(a0.to_f64() + cur_ea[x], 0.0, 255.0)
+
+            let ru = (tr + 0.5).to_u64().to_u8()
+            let gu = (tg + 0.5).to_u64().to_u8()
+            let bu = (tb + 0.5).to_u64().to_u8()
+            let au = (ta + 0.5).to_u64().to_u8()
+            let qkey = if au == 0u8 { 0u32 } else { pack_rgba(ru, gu, bu, au) }
+
+            let idx = if exact_map.lookup(qkey) is .Some(ei) {
+                ei
+            } else if nn_cache.lookup(qkey) is .Some(ci) {
+                ci
+            } else {
+                let ni = nearest_palette_index(ru, gu, bu, au, pal_labs.view_of(), lut)
+                nn_cache.insert(qkey, ni)
+                ni
+            }
+            indices[pi] = idx
+
+            let chosen = palette[idx.to_u64()]
+            // Clamp error magnitude so sharp edges never bleed across boundaries
+            let er = std.f64.clamp(tr - unpack_r(chosen).to_f64(), -24.0, 24.0) * dither_strength
+            let eg = std.f64.clamp(tg - unpack_g(chosen).to_f64(), -24.0, 24.0) * dither_strength
+            let eb = std.f64.clamp(tb - unpack_b(chosen).to_f64(), -24.0, 24.0) * dither_strength
+            let ea = std.f64.clamp(ta - unpack_a(chosen).to_f64(), -24.0, 24.0) * dither_strength
+
+            // Serpentine Floyd-Steinberg diffusion (only into non-flat neighbors!)
+            let dir_next = if ltr { x + 1u64 < w } else { x > 0u64 }
+            if dir_next {
+                let nx = if ltr { x + 1u64 } else { x - 1u64 }
+                if !flat_mask[y * w + nx] {
+                    cur_er[nx] = cur_er[nx] + er * (7.0 / 16.0)
+                    cur_eg[nx] = cur_eg[nx] + eg * (7.0 / 16.0)
+                    cur_eb[nx] = cur_eb[nx] + eb * (7.0 / 16.0)
+                    cur_ea[nx] = cur_ea[nx] + ea * (7.0 / 16.0)
+                }
+            }
+            if y + 1u64 < h {
+                let ny = (y + 1u64) * w
+                if !flat_mask[ny + x] {
+                    nxt_er[x] = nxt_er[x] + er * (5.0 / 16.0)
+                    nxt_eg[x] = nxt_eg[x] + eg * (5.0 / 16.0)
+                    nxt_eb[x] = nxt_eb[x] + eb * (5.0 / 16.0)
+                    nxt_ea[x] = nxt_ea[x] + ea * (5.0 / 16.0)
+                }
+                if ltr {
+                    if x > 0u64 && !flat_mask[ny + x - 1u64] {
+                        nxt_er[x - 1u64] = nxt_er[x - 1u64] + er * (3.0 / 16.0)
+                        nxt_eg[x - 1u64] = nxt_eg[x - 1u64] + eg * (3.0 / 16.0)
+                        nxt_eb[x - 1u64] = nxt_eb[x - 1u64] + eb * (3.0 / 16.0)
+                        nxt_ea[x - 1u64] = nxt_ea[x - 1u64] + ea * (3.0 / 16.0)
+                    }
+                    if x + 1u64 < w && !flat_mask[ny + x + 1u64] {
+                        nxt_er[x + 1u64] = nxt_er[x + 1u64] + er * (1.0 / 16.0)
+                        nxt_eg[x + 1u64] = nxt_eg[x + 1u64] + eg * (1.0 / 16.0)
+                        nxt_eb[x + 1u64] = nxt_eb[x + 1u64] + eb * (1.0 / 16.0)
+                        nxt_ea[x + 1u64] = nxt_ea[x + 1u64] + ea * (1.0 / 16.0)
+                    }
+                } else {
+                    if x + 1u64 < w && !flat_mask[ny + x + 1u64] {
+                        nxt_er[x + 1u64] = nxt_er[x + 1u64] + er * (3.0 / 16.0)
+                        nxt_eg[x + 1u64] = nxt_eg[x + 1u64] + eg * (3.0 / 16.0)
+                        nxt_eb[x + 1u64] = nxt_eb[x + 1u64] + eb * (3.0 / 16.0)
+                        nxt_ea[x + 1u64] = nxt_ea[x + 1u64] + ea * (3.0 / 16.0)
+                    }
+                    if x > 0u64 && !flat_mask[ny + x - 1u64] {
+                        nxt_er[x - 1u64] = nxt_er[x - 1u64] + er * (1.0 / 16.0)
+                        nxt_eg[x - 1u64] = nxt_eg[x - 1u64] + eg * (1.0 / 16.0)
+                        nxt_eb[x - 1u64] = nxt_eb[x - 1u64] + eb * (1.0 / 16.0)
+                        nxt_ea[x - 1u64] = nxt_ea[x - 1u64] + ea * (1.0 / 16.0)
+                    }
+                }
+            }
+        }
+        // Swap next error row into cur
+        for x in 0..w {
+            cur_er[x] = nxt_er[x]
+            cur_eg[x] = nxt_eg[x]
+            cur_eb[x] = nxt_eb[x]
+            cur_ea[x] = nxt_ea[x]
+        }
+    }
+
+    // Compact palette to remove any unused entries
+    let used: Vec<bool> = Vec.filled(k, false)
+    for i in 0..indices.len() {
+        used[indices[i].to_u64()] = true
+    }
+    let remap: Vec<u8> = Vec.filled(k, 0u8)
+    let compact_pal: Vec<u32> = []
+    for i in 0..k {
+        if used[i] {
+            remap[i] = compact_pal.len().to_u8()
+            compact_pal.push(palette[i])
+        }
+    }
+    for i in 0..indices.len() {
+        indices[i] = remap[indices[i].to_u64()]
+    }
+
+    IndexedImage {
+        w,
+        h,
+        palette: move compact_pal,
+        indices: move indices,
+    }
+}
+
+pub fn passes_quality_gate(q: QualityReport, cfg: AutoIndexConfig) -> bool {
+    q.global_rmse <= cfg.max_global_rmse
+        && q.worst_block_de <= cfg.max_worst_block_de
+        && q.p999_de <= cfg.max_p999_de
+}
+
+test "ui quantizer pins exact flat colors" {
+    // 16x16 image with flat background (240, 244, 248) and a small red accent box
+    let w: u64 = 16u64
+    let h: u64 = 16u64
+    let px: Vec<u8> = Vec.filled(w * h * 4u64, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4u64
+            if x >= 6u64 && x < 10u64 && y >= 6u64 && y < 10u64 {
+                px[p] = 220u8
+                px[p + 1u64] = 40u8
+                px[p + 2u64] = 50u8
+                px[p + 3u64] = 255u8
+            } else {
+                px[p] = 240u8
+                px[p + 1u64] = 244u8
+                px[p + 2u64] = 248u8
+                px[p + 3u64] = 255u8
+            }
+        }
+    }
+    let lut = build_srgb_lut()
+    let flat = detect_flat_mask(px.view_of(), w, h)
+    let pal = build_ui_palette(px.view_of(), flat.view_of(), w, h, 16u64, lut.view_of())
+    let indexed = map_pixels_selective_dither(px.view_of(), flat.view_of(), w, h, pal.view_of(), 0.5, lut.view_of())
+    let recon = indexed_to_rgba(indexed)
+    let qr = evaluate_quality(px.view_of(), recon.view_of(), w, h, lut.view_of())
+    assert qr.global_rmse == 0.0
+    assert qr.worst_block_de == 0.0
+}

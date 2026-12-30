@@ -1,0 +1,64 @@
+namespace skissa_png
+
+/// C / WebAssembly ABI entry point:
+/// Optimizes PNG, APNG, or GIF bytes from `input` into caller-allocated `out`.
+/// - `auto_index`: 0 = lossless, 1 = UI-safe auto-index, 2 = aggressive/lossy auto-index
+/// - `effort`: 0 = fast, 1 = balanced, 2 = max
+/// - `keep_color`: 0 = strip color profile chunks, 1 = keep iCCP/sRGB/gAMA/cHRM
+/// Returns bytes written (>= 0), -1 on decode error, -2 if `out` buffer is too small.
+@export("skissa_optimize_png")
+pub fn skissa_optimize_png(
+    input: [u8],
+    auto_index: u8,
+    effort: u8,
+    keep_color: u8,
+    mut out: [u8],
+) -> i64 {
+    skissa_optimize(input, 0u8, auto_index, effort, keep_color, mut out)
+}
+
+/// Universal optimizer & cross-converter ABI:
+/// - `out_fmt`: 0 = same format as input (never grows!), 1 = force PNG/APNG, 2 = force GIF
+@export("skissa_optimize")
+pub fn skissa_optimize(
+    input: [u8],
+    out_fmt: u8,
+    auto_index: u8,
+    effort: u8,
+    keep_color: u8,
+    mut out: [u8],
+) -> i64 {
+    let opts = OptimizeOptions {
+        auto_index: auto_index != 0u8,
+        keep_color_chunks: keep_color != 0u8,
+        effort,
+        auto_index_cfg: if auto_index == 2u8 {
+            aggressive_auto_index_config()
+        } else {
+            default_auto_index_config()
+        },
+    }
+    let in_is_gif = is_gif_bytes(input)
+    let res = provide { std.tasks.PoolTasks } {
+        try {
+            if in_is_gif && out_fmt == 1u8 {
+                convert_gif_to_apng(input, opts)?
+            } else if in_is_gif {
+                optimize_gif(input, opts)?
+            } else if out_fmt == 2u8 {
+                convert_png_to_gif(input, opts)?
+            } else {
+                optimize_png(input, opts)?
+            }
+        } catch {
+            _ => return -1i64
+        }
+    }
+    if res.bytes.len() > out.len() {
+        return -2i64
+    }
+    for i in 0..res.bytes.len() {
+        out[i] = res.bytes[i]
+    }
+    res.bytes.len().to_i64()
+}

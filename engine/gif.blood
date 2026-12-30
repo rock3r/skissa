@@ -1,0 +1,1226 @@
+namespace skissa_png
+
+pub struct DecodedGif {
+    pub w: u32,
+    pub h: u32,
+    pub loop_count: Option<u32>,
+    pub frames: Vec<ApngFrame>,
+}
+
+/// Detect GIF87a / GIF89a magic bytes.
+pub fn is_gif_bytes(data: [u8]) -> bool {
+    data.len() >= 6u64
+        && data[0u64] == 71u8 // 'G'
+        && data[1u64] == 73u8 // 'I'
+        && data[2u64] == 70u8 // 'F'
+        && data[3u64] == 56u8 // '8'
+        && (data[4u64] == 55u8 || data[4u64] == 57u8) // '7' or '9'
+        && data[5u64] == 97u8 // 'a'
+}
+
+/// Decode an animated (or static) GIF into canonical full-canvas RGBA frames using Blood's `image` decoder.
+pub fn decode_gif(data: [u8]) -> DecodedGif fails { PngOptError } {
+    let caps = image.Caps {}
+    let reader = image.gif_open(data, caps) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "image.gif_open failed" }
+    }
+    let loop_count = reader.loop_count()
+    let frames: Vec<ApngFrame> = []
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+
+    while true {
+        let next = image.gif_next(data, mut reader) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "image.gif_next failed" }
+        }
+        let .Some(gf) = next else { break }
+        let view_img = reader.frame()
+        w = view_img.w
+        h = view_img.h
+        let delay_cs: u16 = if gf.delay_ms / 10u32 > 65535u32 {
+            65535u16
+        } else {
+            (gf.delay_ms / 10u32).to_u16()
+        }
+        frames.push(ApngFrame {
+            rgba: clean_dirty_alpha_zero(view_img.pixels.view_of()),
+            delay_num: delay_cs,
+            delay_den: 100u16,
+        })
+    }
+
+    if frames.len() == 0u64 || w == 0u32 || h == 0u32 {
+        fail PngOptError.DecodeFailed { msg: "GIF contained no frames" }
+    }
+
+    DecodedGif {
+        w,
+        h,
+        loop_count,
+        frames: move frames,
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+/// Minimum GIF power-of-2 color table size (2, 4, 8, 16, 32, 64, 128, 256) and corresponding LZW min_code_size (2..=8).
+priv fn gif_pow2_and_mcs(ncolors: u64) -> (u64, u8, u8) {
+    // Returns (table_entries, size_field 0..=7 where 2^(field+1)=entries, min_code_size 2..=8)
+    if ncolors <= 2u64 {
+        (2u64, 0u8, 2u8)
+    } else if ncolors <= 4u64 {
+        (4u64, 1u8, 2u8)
+    } else if ncolors <= 8u64 {
+        (8u64, 2u8, 3u8)
+    } else if ncolors <= 16u64 {
+        (16u64, 3u8, 4u8)
+    } else if ncolors <= 32u64 {
+        (32u64, 4u8, 5u8)
+    } else if ncolors <= 64u64 {
+        (64u64, 5u8, 6u8)
+    } else if ncolors <= 128u64 {
+        (128u64, 6u8, 7u8)
+    } else {
+        (256u64, 7u8, 8u8)
+    }
+}
+
+/// Convert RGBA pixels to strict GIF 1-bit transparency (alpha < 128 -> transparent 0, else opaque).
+priv fn normalize_gif_alpha(rgba: [u8]) -> Vec<u8> {
+    let out = rgba.to_vec()
+    let npix = out.len() / 4u64
+    for i in 0..npix {
+        let p = i * 4u64
+        if out[p + 3u64] < 128u8 {
+            out[p] = 0u8; out[p + 1u64] = 0u8; out[p + 2u64] = 0u8; out[p + 3u64] = 0u8
+        } else {
+            out[p + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+priv fn gif_pix_eq(a: [u8], b: [u8], p: u64) -> bool {
+    let aa = a[p + 3u64]
+    let ba = b[p + 3u64]
+    if aa != ba {
+        return false
+    }
+    if aa == 0u8 {
+        true
+    } else {
+        a[p] == b[p] && a[p + 1u64] == b[p + 1u64] && a[p + 2u64] == b[p + 2u64]
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct GifDirtyRect {
+    x0: u64,
+    y0: u64,
+    bw: u64,
+    bh: u64,
+    changed: u64,
+    has_erased: bool, // true if any pixel went opaque -> transparent (illegal under DoNotDispose!)
+}
+
+priv fn compute_gif_dirty_rect(base: [u8], target: [u8], w: u64, h: u64) -> GifDirtyRect {
+    let min_x = w
+    let min_y = h
+    let max_x: u64 = 0u64
+    let max_y: u64 = 0u64
+    let changed: u64 = 0u64
+    let has_erased = false
+
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let p = (row + x) * 4u64
+            if !gif_pix_eq(base, target, p) {
+                changed += 1u64
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+                if target[p + 3u64] == 0u8 && base[p + 3u64] != 0u8 {
+                    has_erased = true
+                }
+            }
+        }
+    }
+
+    if changed == 0u64 {
+        return GifDirtyRect { x0: 0u64, y0: 0u64, bw: 1u64, bh: 1u64, changed: 0u64, has_erased: false }
+    }
+    GifDirtyRect {
+        x0: min_x,
+        y0: min_y,
+        bw: max_x - min_x + 1u64,
+        bh: max_y - min_y + 1u64,
+        changed,
+        has_erased,
+    }
+}
+
+priv struct GifPlannedFrame {
+    x_off: u64,
+    y_off: u64,
+    bw: u64,
+    bh: u64,
+    delay_cs: u16,
+    disposal: u8,          // 1 = DoNotDispose, 2 = RestoreToBackground, 3 = RestoreToPrevious
+    sub_rgba: Vec<u8>,     // target RGBA of dirty rect
+    is_wildcard: Vec<bool>, // true iff pixel matches underlying canvas (can emit trans OR actual color!)
+    needs_trans: bool,     // true iff sub_rgba has alpha==0 OR any wildcard exists
+}
+
+/// Plan optimal GIF disposal methods & minimal dirty rects with 1-step lookahead,
+/// enforcing exact 1-bit transparency feasibility (never leaving un-erasable opaque pixels).
+priv fn plan_gif_frames(frames: [ApngFrame], w: u64, h: u64) -> Vec<GifPlannedFrame> {
+    let n = frames.len()
+    let planned: Vec<GifPlannedFrame> = Vec.with_capacity(n)
+    let canvas: Vec<u8> = Vec.filled(w * h * 4u64, 0u8)
+
+    for t in 0..n {
+        let target = frames[t].rgba.view_of()
+        // Frame 0 always covers full canvas (0, 0, w, h) so background_color_index never leaks on any GIF decoder!
+        let rect = if t == 0u64 {
+            GifDirtyRect { x0: 0u64, y0: 0u64, bw: w, bh: h, changed: w * h, has_erased: false }
+        } else {
+            compute_gif_dirty_rect(canvas.view_of(), target, w, h)
+        }
+
+        // Extract dirty sub-rect and wildcard mask
+        let npix = rect.bw * rect.bh
+        let sub_rgba: Vec<u8> = Vec.filled(npix * 4u64, 0u8)
+        let is_wildcard: Vec<bool> = Vec.filled(npix, false)
+        let needs_trans = false
+
+        for y in 0..rect.bh {
+            let sy = rect.y0 + y
+            for x in 0..rect.bw {
+                let sx = rect.x0 + x
+                let sp = (sy * w + sx) * 4u64
+                let dp = (y * rect.bw + x) * 4u64
+                sub_rgba[dp] = target[sp]
+                sub_rgba[dp + 1u64] = target[sp + 1u64]
+                sub_rgba[dp + 2u64] = target[sp + 2u64]
+                sub_rgba[dp + 3u64] = target[sp + 3u64]
+                if target[sp + 3u64] == 0u8 {
+                    needs_trans = true
+                }
+                if gif_pix_eq(canvas.view_of(), target, sp) {
+                    is_wildcard[y * rect.bw + x] = true
+                    needs_trans = true
+                }
+            }
+        }
+
+        // Choose optimal disposal for frame t by looking ahead to frame t+1!
+        let best_disp: u8 = 1u8 // DoNotDispose
+        if t + 1u64 < n {
+            let next_target = frames[t + 1u64].rgba.view_of()
+
+            // Candidate 1: DoNotDispose (next canvas = target)
+            let r_none = compute_gif_dirty_rect(target, next_target, w, h)
+            let score_none: u64 = if r_none.has_erased {
+                std.u64.MAX
+            } else {
+                r_none.bw * r_none.bh + r_none.changed
+            }
+
+            // Candidate 2: RestoreToBackground (clear rect to transparent 0)
+            let c_bg = target.to_vec()
+            for y in 0..rect.bh {
+                let row = (rect.y0 + y) * w
+                for x in 0..rect.bw {
+                    let p = (row + rect.x0 + x) * 4u64
+                    c_bg[p] = 0u8; c_bg[p + 1u64] = 0u8; c_bg[p + 2u64] = 0u8; c_bg[p + 3u64] = 0u8
+                }
+            }
+            let r_bg = compute_gif_dirty_rect(c_bg.view_of(), next_target, w, h)
+            let score_bg: u64 = if r_bg.has_erased {
+                std.u64.MAX
+            } else {
+                r_bg.bw * r_bg.bh + r_bg.changed
+            }
+
+            // Candidate 3: RestoreToPrevious (reverts to `canvas` before frame t!)
+            let score_prev: u64 = if t > 0u64 {
+                let r_prev = compute_gif_dirty_rect(canvas.view_of(), next_target, w, h)
+                if r_prev.has_erased {
+                    std.u64.MAX
+                } else {
+                    r_prev.bw * r_prev.bh + r_prev.changed
+                }
+            } else {
+                std.u64.MAX
+            }
+
+            best_disp = 1u8
+            let best_score = score_none
+            if score_bg < best_score {
+                best_score = score_bg
+                best_disp = 2u8
+            }
+            if score_prev < best_score {
+                best_score = score_prev
+                best_disp = 3u8
+            }
+            // Fallback safety: if somehow all 3 had erased pixels (e.g. opaque outside rect erased),
+            // expand to full-canvas clear? No: if rect was computed from canvas->target, clearing rect
+            // leaves pixels outside rect unchanged; if next_target erases a pixel outside rect, frame 0
+            // or an earlier frame drew it. In that rare case, force full-canvas RestoreToBackground on frame t!
+            if best_score == std.u64.MAX {
+                // Redo frame t as full-canvas with RestoreToBackground so next frame starts clean
+                let full_npix = w * h
+                let f_sub = target.to_vec()
+                let f_wc: Vec<bool> = Vec.filled(full_npix, false)
+                let f_nt = false
+                for i in 0..full_npix {
+                    if f_sub[i * 4u64 + 3u64] == 0u8 { f_nt = true }
+                }
+                let delay_cs = ((frames[t].delay_num.to_u64() * 100u64) / (if frames[t].delay_den == 0u16 { 100u64 } else { frames[t].delay_den.to_u64() })).to_u16()
+                planned.push(GifPlannedFrame {
+                    x_off: 0u64,
+                    y_off: 0u64,
+                    bw: w,
+                    bh: h,
+                    delay_cs,
+                    disposal: 2u8,
+                    sub_rgba: move f_sub,
+                    is_wildcard: move f_wc,
+                    needs_trans: f_nt,
+                })
+                canvas = Vec.filled(w * h * 4u64, 0u8)
+                continue
+            }
+        }
+
+        let delay_cs = ((frames[t].delay_num.to_u64() * 100u64) / (if frames[t].delay_den == 0u16 { 100u64 } else { frames[t].delay_den.to_u64() })).to_u16()
+        planned.push(GifPlannedFrame {
+            x_off: rect.x0,
+            y_off: rect.y0,
+            bw: rect.bw,
+            bh: rect.bh,
+            delay_cs,
+            disposal: best_disp,
+            sub_rgba: move sub_rgba,
+            is_wildcard: move is_wildcard,
+            needs_trans,
+        })
+
+        // Advance canvas to post-disposal state
+        if best_disp == 1u8 {
+            canvas = target.to_vec()
+        } else if best_disp == 2u8 {
+            canvas = target.to_vec()
+            for y in 0..rect.bh {
+                let row = (rect.y0 + y) * w
+                for x in 0..rect.bw {
+                    let p = (row + rect.x0 + x) * 4u64
+                    canvas[p] = 0u8; canvas[p + 1u64] = 0u8; canvas[p + 2u64] = 0u8; canvas[p + 3u64] = 0u8
+                }
+            }
+        }
+        // best_disp == 3 (RestoreToPrevious): canvas stays unchanged!
+    }
+    planned
+}
+
+// =========================================================================
+// Wildcard-Pixel ("Don't-Care") LZW Encoder for GIF89a!
+// =========================================================================
+
+priv struct GifSubBlockWriter {
+    out: Vec<u8>,
+    sub: Vec<u8>,
+    acc: u64,
+    bits: u64,
+}
+
+priv fn gbw_new(cap: u64) -> GifSubBlockWriter {
+    GifSubBlockWriter {
+        out: Vec.with_capacity(cap),
+        sub: Vec.with_capacity(255u64),
+        acc: 0u64,
+        bits: 0u64,
+    }
+}
+
+priv fn gbw_flush_sub(mut w: GifSubBlockWriter) {
+    if w.sub.len() > 0u64 {
+        w.out.push(w.sub.len().to_u8())
+        for i in 0..w.sub.len() {
+            w.out.push(w.sub[i])
+        }
+        w.sub.clear()
+    }
+}
+
+priv fn gbw_put(mut w: GifSubBlockWriter, code: u64, width: u64) {
+    w.acc = w.acc | (code << w.bits)
+    w.bits += width
+    while w.bits >= 8u64 {
+        w.sub.push((w.acc & 255u64).to_u8())
+        w.acc = w.acc >> 8u64
+        w.bits -= 8u64
+        if w.sub.len() == 255u64 {
+            gbw_flush_sub(mut w)
+        }
+    }
+}
+
+priv fn gbw_finish(move w: GifSubBlockWriter) -> Vec<u8> {
+    if w.bits > 0u64 {
+        w.sub.push((w.acc & 255u64).to_u8())
+        w.acc = 0u64
+        w.bits = 0u64
+    }
+    gbw_flush_sub(mut w)
+    w.out.push(0u8) // block terminator
+    move w.out
+}
+
+// Fast open-addressed LZW trie with O(1) generation-stamped clear (table size 8192 for max 4096 entries)
+priv const LZW_HASH_SIZE: u64 = 8192u64
+priv const LZW_HASH_MASK: u64 = 8191u64
+
+@overflow(wrap)
+priv fn lzw_hash(prefix: u32, sym: u8) -> u64 {
+    let k = (prefix << 8u32) | sym.to_u32()
+    ((k * 2654435761u32) >> 19u32).to_u64() & LZW_HASH_MASK
+}
+
+priv fn lzw_find(
+    keys: [u32],
+    vals: [u16],
+    stamps: [u32],
+    gen: u32,
+    prefix: u32,
+    sym: u8,
+) -> i32 {
+    let key = (prefix << 8u32) | sym.to_u32()
+    let idx = lzw_hash(prefix, sym)
+    while stamps[idx] == gen {
+        if keys[idx] == key {
+            return vals[idx].to_i32()
+        }
+        idx = (idx + 1u64) & LZW_HASH_MASK
+    }
+    -1i32
+}
+
+priv fn lzw_insert(
+    mut keys: [u32],
+    mut vals: [u16],
+    mut stamps: [u32],
+    gen: u32,
+    prefix: u32,
+    sym: u8,
+    code: u16,
+) {
+    let key = (prefix << 8u32) | sym.to_u32()
+    let idx = lzw_hash(prefix, sym)
+    while stamps[idx] == gen {
+        idx = (idx + 1u64) & LZW_HASH_MASK
+    }
+    stamps[idx] = gen
+    keys[idx] = key
+    vals[idx] = code
+}
+
+/// Encode GIF LZW stream (returns min_code_size byte + sub-blocks + 0x00 terminator).
+/// - `use_wildcards`: when true, any pixel with `is_wildcard[i]` and `alt_idx[i] != 255` can legally
+///   emit EITHER `trans_idx` OR `alt_idx[i]`; picks whichever extends the longest LZW trie string!
+/// - `deferred_clear`: when true, holds the 4096-entry dictionary when full until compression ratio degrades!
+pub fn encode_gif_lzw(
+    primary_idx: [u8],
+    alt_idx: [u8],       // valid color index (or 255 if no alt) for wildcard pixels
+    is_wildcard: [bool],
+    trans_idx: u8,
+    min_code_size: u8,
+    use_wildcards: bool,
+    deferred_clear: bool,
+) -> Vec<u8> {
+    let n = primary_idx.len()
+    let mcs = min_code_size.to_u64()
+    let clear_code: u64 = 1u64 << mcs
+    let eoi_code: u64 = clear_code + 1u64
+
+    let bw = gbw_new(n / 2u64 + 32u64)
+    bw.out.push(min_code_size)
+
+    let keys: Vec<u32> = Vec.filled(LZW_HASH_SIZE, 0u32)
+    let vals: Vec<u16> = Vec.filled(LZW_HASH_SIZE, 0u16)
+    let stamps: Vec<u32> = Vec.filled(LZW_HASH_SIZE, 0u32)
+    let gen: u32 = 1u32
+
+    let code_size: u64 = mcs + 1u64
+    let next_code: u64 = eoi_code + 1u64
+    let max_for_width: u64 = 1u64 << code_size
+
+    gbw_put(mut bw, clear_code, code_size)
+    if n == 0u64 {
+        gbw_put(mut bw, eoi_code, code_size)
+        return gbw_finish(move bw)
+    }
+
+    // Choose initial pixel symbol
+    let first_sym: u8 = if use_wildcards && is_wildcard[0u64] && alt_idx[0u64] != 255u8 {
+        if n > 1u64 && !is_wildcard[1u64] && primary_idx[1u64] == alt_idx[0u64] {
+            alt_idx[0u64]
+        } else {
+            trans_idx
+        }
+    } else {
+        primary_idx[0u64]
+    }
+    let cur: u32 = first_sym.to_u32()
+
+    // Deferred-clear efficiency tracker (output bits vs input pixels since dictionary filled)
+    let full_pixels: u64 = 0u64
+    let full_codes: u64 = 0u64
+    let best_ratio_num: u64 = 0u64
+    let best_ratio_den: u64 = 1u64
+
+    for i in 1..n {
+        let sym: u8 = if use_wildcards && is_wildcard[i] && alt_idx[i] != 255u8 && alt_idx[i] != trans_idx {
+            let a = trans_idx
+            let b = alt_idx[i]
+            let ca = lzw_find(keys.view_of(), vals.view_of(), stamps.view_of(), gen, cur, a)
+            let cb = lzw_find(keys.view_of(), vals.view_of(), stamps.view_of(), gen, cur, b)
+            if ca >= 0i32 && cb < 0i32 {
+                a
+            } else if cb >= 0i32 && ca < 0i32 {
+                b
+            } else if ca >= 0i32 && cb >= 0i32 {
+                // Both continue the trie! Look 1 pixel ahead to pick the deeper continuation!
+                if i + 1u64 < n {
+                    let nxt = primary_idx[i + 1u64]
+                    let da = lzw_find(keys.view_of(), vals.view_of(), stamps.view_of(), gen, ca.to_u32(), nxt)
+                    let db = lzw_find(keys.view_of(), vals.view_of(), stamps.view_of(), gen, cb.to_u32(), nxt)
+                    if db >= 0i32 && da < 0i32 { b } else { a }
+                } else {
+                    a
+                }
+            } else {
+                // Neither continues the trie: start new string matching next pixel if possible!
+                if i + 1u64 < n && !is_wildcard[i + 1u64] && primary_idx[i + 1u64] == b {
+                    b
+                } else {
+                    a
+                }
+            }
+        } else {
+            primary_idx[i]
+        }
+
+        let found = lzw_find(keys.view_of(), vals.view_of(), stamps.view_of(), gen, cur, sym)
+        if found >= 0i32 {
+            cur = found.to_u32()
+        } else {
+            gbw_put(mut bw, cur.to_u64(), code_size)
+            if next_code < 4096u64 {
+                let kview = keys.slice_mut(0u64, LZW_HASH_SIZE)
+                let vview = vals.slice_mut(0u64, LZW_HASH_SIZE)
+                let sview = stamps.slice_mut(0u64, LZW_HASH_SIZE)
+                lzw_insert(mut kview, mut vview, mut sview, gen, cur, sym, next_code.to_u16())
+                next_code += 1u64
+                if next_code > max_for_width && code_size < 12u64 {
+                    code_size += 1u64
+                    max_for_width = 1u64 << code_size
+                }
+            } else {
+                let do_clear = if !deferred_clear {
+                    true
+                } else {
+                    full_codes += 1u64
+                    if full_codes >= 128u64 {
+                        // Measure pixels/code over this 128-code window; clear if efficiency dropped >25%
+                        let cur_p = i - full_pixels
+                        if best_ratio_num == 0u64 {
+                            best_ratio_num = cur_p
+                            best_ratio_den = full_codes
+                            full_pixels = i
+                            full_codes = 0u64
+                            false
+                        } else if cur_p * 4u64 < best_ratio_num * 3u64 {
+                            true
+                        } else {
+                            if cur_p > best_ratio_num {
+                                best_ratio_num = cur_p
+                            }
+                            full_pixels = i
+                            full_codes = 0u64
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if do_clear {
+                    gbw_put(mut bw, clear_code, code_size)
+                    gen += 1u32
+                    code_size = mcs + 1u64
+                    next_code = eoi_code + 1u64
+                    max_for_width = 1u64 << code_size
+                    full_pixels = i
+                    full_codes = 0u64
+                    best_ratio_num = 0u64
+                }
+            }
+            cur = sym.to_u32()
+        }
+    }
+
+    gbw_put(mut bw, cur.to_u64(), code_size)
+    gbw_put(mut bw, eoi_code, code_size)
+    gbw_finish(move bw)
+}
+
+/// Pack a GIF RGB palette (`palette` of packed RGBA u32) padded to `pow2_size` entries (3 bytes each).
+priv fn build_gif_ct_bytes(palette: [u32], pow2_size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pow2_size * 3u64, 0u8)
+    for i in 0..palette.len() {
+        let c = palette[i]
+        out[i * 3u64] = unpack_r(c)
+        out[i * 3u64 + 1u64] = unpack_g(c)
+        out[i * 3u64 + 2u64] = unpack_b(c)
+    }
+    out
+}
+
+/// Build the best Global Color Table (up to 256 entries, reserving index 0 for transparent if `any_trans`).
+priv fn build_global_gif_palette(planned: [GifPlannedFrame]) -> (Vec<u32>, bool, bool) {
+    let any_trans = false
+    let counts: Map<u32, u64> = Map.new()
+
+    for fi in 0..planned.len() {
+        let pf = planned[fi]
+        if pf.needs_trans {
+            any_trans = true
+        }
+        let px = pf.sub_rgba.view_of()
+        let npix = pf.bw * pf.bh
+        let dur_w: u64 = if pf.delay_cs > 0u16 { pf.delay_cs.to_u64() } else { 10u64 }
+        for i in 0..npix {
+            let p = i * 4u64
+            if px[p + 3u64] == 0u8 {
+                any_trans = true
+            } else if !pf.is_wildcard[i] {
+                let c = pack_rgba(px[p], px[p + 1u64], px[p + 2u64], 255u8)
+                let cur = counts.lookup(c) ?? 0u64
+                counts.insert(c, cur + dur_w)
+            }
+        }
+    }
+
+    let keys = counts.keys_view()
+    let colors: Vec<u32> = Vec.with_capacity(keys.len())
+    let wts: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let c = keys[i]
+        colors.push(c)
+        wts.push(counts.lookup(c) ?? 0u64)
+    }
+    // Sort descending by weight
+    for i in 1..colors.len() {
+        let kc = colors[i]
+        let kw = wts[i]
+        let j = i
+        while j > 0u64 && wts[j - 1u64] < kw {
+            colors[j] = colors[j - 1u64]
+            wts[j] = wts[j - 1u64]
+            j -= 1u64
+        }
+        colors[j] = kc
+        wts[j] = kw
+    }
+
+    let max_opaque: u64 = if any_trans { 255u64 } else { 256u64 }
+    let all_fit = colors.len() <= max_opaque
+    let take = if colors.len() < max_opaque { colors.len() } else { max_opaque }
+    let gct: Vec<u32> = Vec.with_capacity(take + (if any_trans { 1u64 } else { 0u64 }))
+    if any_trans {
+        gct.push(0u32) // index 0 = transparent!
+    }
+    for i in 0..take {
+        gct.push(colors[i])
+    }
+    (gct, any_trans, all_fit)
+}
+
+priv struct EncodedGifFrame {
+    use_lct: bool,
+    lct_size_field: u8,
+    lct_bytes: Vec<u8>,
+    has_trans: bool,
+    trans_idx: u8,
+    lzw_bytes: Vec<u8>,
+}
+
+/// Encode a single GIF frame with a given palette, testing wildcard LZW + immediate/deferred CLEAR.
+priv fn encode_gif_frame_with_palette(
+    pf: GifPlannedFrame,
+    pal: [u32],
+    pal_map: Map<u32, u8>,
+    has_trans: bool,
+    trans_idx: u8,
+    use_lct: bool,
+) -> EncodedGifFrame {
+    let npix = pf.bw * pf.bh
+    let px = pf.sub_rgba.view_of()
+    let primary: Vec<u8> = Vec.with_capacity(npix)
+    let alt: Vec<u8> = Vec.with_capacity(npix)
+
+    for i in 0..npix {
+        let p = i * 4u64
+        let a = px[p + 3u64]
+        if a == 0u8 {
+            primary.push(trans_idx)
+            alt.push(255u8)
+        } else if pf.is_wildcard[i] && has_trans {
+            primary.push(trans_idx)
+            let c = pack_rgba(px[p], px[p + 1u64], px[p + 2u64], 255u8)
+            if pal_map.lookup(c) is .Some(ci) {
+                alt.push(ci)
+            } else {
+                alt.push(255u8)
+            }
+        } else {
+            let c = pack_rgba(px[p], px[p + 1u64], px[p + 2u64], 255u8)
+            let ci = pal_map.lookup(c) ?? 0u8
+            primary.push(ci)
+            alt.push(ci)
+        }
+    }
+
+    let (pow2, sz_field, mcs) = gif_pow2_and_mcs(pal.len())
+
+    // Try 3 LZW variants and keep the smallest exact bitstream!
+    let lzw1 = encode_gif_lzw(primary.view_of(), alt.view_of(), pf.is_wildcard.view_of(), trans_idx, mcs, true, false)
+    let lzw2 = encode_gif_lzw(primary.view_of(), alt.view_of(), pf.is_wildcard.view_of(), trans_idx, mcs, true, true)
+    let lzw3 = encode_gif_lzw(primary.view_of(), alt.view_of(), pf.is_wildcard.view_of(), trans_idx, mcs, false, false)
+
+    let best_lzw = move lzw1
+    if lzw2.len() < best_lzw.len() { best_lzw = move lzw2 }
+    if lzw3.len() < best_lzw.len() { best_lzw = move lzw3 }
+
+    let lct_bytes: Vec<u8> = if use_lct { build_gif_ct_bytes(pal, pow2) } else { [] }
+    EncodedGifFrame {
+        use_lct,
+        lct_size_field: sz_field,
+        lct_bytes: move lct_bytes,
+        has_trans,
+        trans_idx,
+        lzw_bytes: move best_lzw,
+    }
+}
+
+/// Encode one GIF frame, automatically choosing between the Global Color Table (0 LCT bytes)
+/// and a minimal power-of-2 delta-scoped Local Color Table (smaller LZW code width!).
+priv fn encode_gif_frame_optimal(
+    pf: GifPlannedFrame,
+    gct: [u32],
+    gct_map: Map<u32, u8>,
+    gct_has_trans: bool,
+) -> EncodedGifFrame {
+    let npix = pf.bw * pf.bh
+    let px = pf.sub_rgba.view_of()
+
+    // Collect exact unique opaque colors in this frame's dirty rect
+    let opaque_colors: Vec<u32> = []
+    let op_seen: Set<u32> = Set.new()
+    let has_true_trans = false
+    for i in 0..npix {
+        let p = i * 4u64
+        if px[p + 3u64] == 0u8 {
+            has_true_trans = true
+        } else {
+            let c = pack_rgba(px[p], px[p + 1u64], px[p + 2u64], 255u8)
+            if !op_seen.contains(c) && opaque_colors.len() < 256u64 {
+                let _ = op_seen.insert(c)
+                opaque_colors.push(c)
+            }
+        }
+    }
+
+    // Only enable transparency if there are true transparent pixels OR (wildcards exist AND <= 255 opaque colors)
+    let local_needs_trans = has_true_trans || (pf.needs_trans && opaque_colors.len() <= 255u64)
+    let local_pal: Vec<u32> = []
+    let local_map: Map<u32, u8> = Map.new()
+    if local_needs_trans {
+        local_pal.push(0u32)
+    }
+    let all_in_gct = !local_needs_trans || gct_has_trans
+
+    for i in 0..opaque_colors.len() {
+        let c = opaque_colors[i]
+        if !gct_map.contains(c) {
+            all_in_gct = false
+        }
+        if local_pal.len() < 256u64 {
+            let idx = local_pal.len().to_u8()
+            local_pal.push(c)
+            local_map.insert(c, idx)
+        }
+    }
+
+    let gct_cand: Option<EncodedGifFrame> = if all_in_gct {
+        .Some(encode_gif_frame_with_palette(pf, gct, gct_map, local_needs_trans, 0u8, false))
+    } else {
+        .None
+    }
+
+    // Try delta-scoped LCT whenever GCT cannot cover this frame OR when local palette has smaller pow2/LZW bit-width!
+    let (_, _, gct_mcs) = gif_pow2_and_mcs(gct.len())
+    let (_, _, loc_mcs) = gif_pow2_and_mcs(local_pal.len())
+    let try_lct = !all_in_gct || loc_mcs < gct_mcs
+
+    if try_lct && local_pal.len() > 0u64 {
+        let lct_cand = encode_gif_frame_with_palette(pf, local_pal.view_of(), local_map, local_needs_trans, 0u8, true)
+        if gct_cand is .Some(gc) {
+            let g_cost = gc.lzw_bytes.len()
+            let l_cost = lct_cand.lct_bytes.len() + lct_cand.lzw_bytes.len()
+            if g_cost <= l_cost {
+                return gc
+            }
+        }
+        return lct_cand
+    }
+
+    if gct_cand is .Some(gc) {
+        gc
+    } else {
+        encode_gif_frame_with_palette(pf, local_pal.view_of(), local_map, local_needs_trans, 0u8, true)
+    }
+}
+
+/// Assemble a complete GIF89a byte stream from global table + encoded frames.
+priv fn assemble_gif(
+    w: u32,
+    h: u32,
+    loop_count: Option<u32>,
+    gct: [u32],
+    planned: [GifPlannedFrame],
+    encoded: [EncodedGifFrame],
+) -> Vec<u8> {
+    let (gct_pow2, gct_sz_field, _) = gif_pow2_and_mcs(gct.len())
+    let gct_bytes = build_gif_ct_bytes(gct, gct_pow2)
+
+    let out: Vec<u8> = Vec.with_capacity(65536u64)
+    // Header: GIF89a
+    out.push(71u8); out.push(73u8); out.push(70u8); out.push(56u8); out.push(57u8); out.push(97u8)
+    // Logical Screen Descriptor (7 bytes)
+    push_u16_le(mut out, w.to_u16())
+    push_u16_le(mut out, h.to_u16())
+    // Packed: GCT flag (0x80) | color res 7 (0x70) | sort=0 | gct_sz_field
+    out.push(128u8 | 112u8 | gct_sz_field)
+    out.push(0u8) // background color index
+    out.push(0u8) // pixel aspect ratio
+    // Global Color Table
+    for i in 0..gct_bytes.len() {
+        out.push(gct_bytes[i])
+    }
+
+    // NETSCAPE2.0 looping extension (if animated)
+    if planned.len() > 1u64 {
+        let loops: u16 = match loop_count {
+            .Some(n) => if n > 65535u32 { 0u16 } else { n.to_u16() }
+            .None => 0u16 // default infinite loop if unspecified for multi-frame
+        }
+        out.push(33u8); out.push(255u8); out.push(11u8)
+        let ns = b"NETSCAPE2.0"
+        for i in 0..ns.len() { out.push(ns[i]) }
+        out.push(3u8); out.push(1u8)
+        push_u16_le(mut out, loops)
+        out.push(0u8)
+    }
+
+    // Per-frame GCE + Image Descriptor + optional LCT + LZW
+    for i in 0..planned.len() {
+        let pf = planned[i]
+        let ef = encoded[i]
+
+        // Graphic Control Extension (8 bytes)
+        out.push(33u8); out.push(249u8); out.push(4u8)
+        let trans_flag: u8 = if ef.has_trans { 1u8 } else { 0u8 }
+        let gce_packed: u8 = ((pf.disposal & 7u8) << 2u8) | trans_flag
+        out.push(gce_packed)
+        push_u16_le(mut out, pf.delay_cs)
+        out.push(ef.trans_idx)
+        out.push(0u8)
+
+        // Image Descriptor (10 bytes)
+        out.push(44u8)
+        push_u16_le(mut out, pf.x_off.to_u16())
+        push_u16_le(mut out, pf.y_off.to_u16())
+        push_u16_le(mut out, pf.bw.to_u16())
+        push_u16_le(mut out, pf.bh.to_u16())
+        let img_packed: u8 = if ef.use_lct { 128u8 | ef.lct_size_field } else { 0u8 }
+        out.push(img_packed)
+
+        if ef.use_lct {
+            for k in 0..ef.lct_bytes.len() {
+                out.push(ef.lct_bytes[k])
+            }
+        }
+        for k in 0..ef.lzw_bytes.len() {
+            out.push(ef.lzw_bytes[k])
+        }
+    }
+
+    out.push(59u8) // GIF trailer ';'
+    out
+}
+
+/// Encode canonical RGBA frames as an optimized multi-pass animated GIF (parallel across frames!).
+/// If any frame has > 255 opaque colors (e.g. APNG/PNG -> GIF), runs zero-boil Oklab quantization first!
+pub fn encode_frames_as_gif(
+    w: u32,
+    h: u32,
+    loop_count: Option<u32>,
+    raw_frames: [ApngFrame],
+    allow_lossy_palette_snap: bool,
+    cfg: AutoIndexConfig,
+) -> (Vec<u8>, u64, u64) needs { std.tasks.Tasks } {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+
+    // Normalize 1-bit GIF alpha & dedup identical frames
+    let norm: Vec<ApngFrame> = Vec.with_capacity(raw_frames.len())
+    for i in 0..raw_frames.len() {
+        norm.push(ApngFrame {
+            rgba: normalize_gif_alpha(raw_frames[i].rgba.view_of()),
+            delay_num: raw_frames[i].delay_num,
+            delay_den: raw_frames[i].delay_den,
+        })
+    }
+    let deduped = dedup_apng_frames(norm.view_of())
+
+    // Check if any frame exceeds 255 opaque colors (can happen when converting APNG/PNG -> GIF)
+    let needs_quant = false
+    for fi in 0..deduped.len() {
+        let px = deduped[fi].rgba.view_of()
+        let seen: Set<u32> = Set.new()
+        for i in 0..wu * hu {
+            let p = i * 4u64
+            if px[p + 3u64] != 0u8 {
+                let _ = seen.insert(pack_rgba(px[p], px[p + 1u64], px[p + 2u64], 255u8))
+                if seen.len() > 255u64 {
+                    needs_quant = true
+                    break
+                }
+            }
+        }
+        if needs_quant { break }
+    }
+
+    let work_frames = if needs_quant || allow_lossy_palette_snap {
+        // Zero-boil shared palette quantization (for >255 color inputs, OR power-of-2 snapping in lossy mode!)
+        let lut = build_srgb_lut()
+        let flat0 = detect_flat_mask(deduped[0u64].rgba.view_of(), wu, hu)
+        // Pick target palette size: 255 if >255 colors; or step down to power-of-2 minus 1 if snapping
+        let target_k: u64 = if needs_quant { 255u64 } else { 127u64 }
+        let pal_raw = build_ui_palette(deduped[0u64].rgba.view_of(), flat0.view_of(), wu, hu, target_k, lut.view_of())
+        let shared: Vec<u32> = [0u32]
+        let sset: Set<u32> = Set.new()
+        let _ = sset.insert(0u32)
+        for i in 0..pal_raw.len() {
+            if unpack_a(pal_raw[i]) != 0u8 {
+                let c = pack_rgba(unpack_r(pal_raw[i]), unpack_g(pal_raw[i]), unpack_b(pal_raw[i]), 255u8)
+                if !sset.contains(c) && shared.len() < 256u64 {
+                    let _ = sset.insert(c)
+                    shared.push(c)
+                }
+            }
+        }
+        let idx0 = map_pixels_selective_dither(deduped[0u64].rgba.view_of(), flat0.view_of(), wu, hu, shared.view_of(), cfg.dither_strength, lut.view_of())
+        let prev_q = indexed_to_rgba(idx0)
+        let q0_ok = needs_quant || passes_quality_gate(evaluate_quality(deduped[0u64].rgba.view_of(), prev_q.view_of(), wu, hu, lut.view_of()), cfg)
+        if !q0_ok {
+            move deduped
+        } else {
+            let pal_labs: Vec<OklabA> = Vec.with_capacity(shared.len())
+            for i in 0..shared.len() {
+                let c = shared[i]
+                pal_labs.push(rgba_to_oklaba(unpack_r(c), unpack_g(c), unpack_b(c), unpack_a(c), lut.view_of()))
+            }
+            let nn_cache: Map<u32, u32> = Map.new()
+            let qfs: Vec<ApngFrame> = [ApngFrame { rgba: prev_q.view_of().to_vec(), delay_num: deduped[0u64].delay_num, delay_den: deduped[0u64].delay_den }]
+            let all_ok = true
+            for t in 1..deduped.len() {
+                let po = deduped[t - 1u64].rgba.view_of()
+                let co = deduped[t].rgba.view_of()
+                let cq = prev_q.view_of().to_vec()
+                for i in 0..wu * hu {
+                    let p = i * 4u64
+                    if gif_pix_eq(po, co, p) { continue }
+                    if co[p + 3u64] == 0u8 {
+                        cq[p] = 0u8; cq[p + 1u64] = 0u8; cq[p + 2u64] = 0u8; cq[p + 3u64] = 0u8
+                        continue
+                    }
+                    let key = pack_rgba(co[p], co[p + 1u64], co[p + 2u64], 255u8)
+                    let chosen = if nn_cache.lookup(key) is .Some(cc) {
+                        cc
+                    } else {
+                        let lab = rgba_to_oklaba(co[p], co[p + 1u64], co[p + 2u64], 255u8, lut.view_of())
+                        let bj: u64 = 1u64
+                        let bd: f64 = std.f64.INFINITY
+                        for j in 1..pal_labs.len() {
+                            let d = oklaba_dist_sq(lab, pal_labs[j])
+                            if d < bd { bd = d; bj = j }
+                        }
+                        let nc = if bj < shared.len() { shared[bj] } else { shared[0u64] }
+                        nn_cache.insert(key, nc)
+                        nc
+                    }
+                    cq[p] = unpack_r(chosen); cq[p + 1u64] = unpack_g(chosen); cq[p + 2u64] = unpack_b(chosen); cq[p + 3u64] = 255u8
+                }
+                if !needs_quant && !passes_quality_gate(evaluate_quality(co, cq.view_of(), wu, hu, lut.view_of()), cfg) {
+                    all_ok = false
+                    break
+                }
+                prev_q = cq.view_of().to_vec()
+                qfs.push(ApngFrame { rgba: move cq, delay_num: deduped[t].delay_num, delay_den: deduped[t].delay_den })
+            }
+            if all_ok { dedup_apng_frames(qfs.view_of()) } else { move deduped }
+        }
+    } else {
+        move deduped
+    }
+
+    let planned = plan_gif_frames(work_frames.view_of(), wu, hu)
+    let (gct, gct_has_trans, _) = build_global_gif_palette(planned.view_of())
+    let gct_map: Map<u32, u8> = Map.new()
+    for i in 0..gct.len() {
+        if !(gct_has_trans && i == 0u64) {
+            gct_map.insert(gct[i], i.to_u8())
+        }
+    }
+
+    let nf = planned.len()
+    let workers = std.tasks.Tasks.width()
+    let max_c = if workers > 1u64 { workers } else { 1u64 }
+    let encoded = std.tasks.for_n_bounded(nf, max_c, { fi =>
+        encode_gif_frame_optimal(planned[fi], gct.view_of(), gct_map, gct_has_trans)
+    })
+
+    let bytes = assemble_gif(w, h, loop_count, gct.view_of(), planned.view_of(), encoded.view_of())
+    (bytes, nf, gct.len())
+}
+
+/// Same-format GIF optimization (enforcing the golden rule: never grow past input!).
+pub fn optimize_gif(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    let dec = decode_gif(input_bytes)?
+    let orig_nf = dec.frames.len()
+    let (opt_ll, nf_ll, gct_ll) = encode_frames_as_gif(
+        dec.w,
+        dec.h,
+        dec.loop_count,
+        dec.frames.view_of(),
+        false,
+        options.auto_index_cfg,
+    )
+
+    let best_bytes = if opt_ll.len() < input_bytes.len() { move opt_ll } else { input_bytes.to_vec() }
+    let lossless_bytes = best_bytes.len()
+    let mode: str = if best_bytes.len() < input_bytes.len() { "gif-lossless" } else { "unchanged" }
+    let note: str = "gif ${orig_nf}->${nf_ll}f (gct=${gct_ll}c)"
+    let used_auto = false
+
+    if options.auto_index {
+        let (opt_ai, nf_ai, gct_ai) = encode_frames_as_gif(
+            dec.w,
+            dec.h,
+            dec.loop_count,
+            dec.frames.view_of(),
+            true,
+            options.auto_index_cfg,
+        )
+        let thresh = (lossless_bytes.to_f64() * (1.0 - options.auto_index_cfg.min_savings_ratio)).to_u64()
+        if opt_ai.len() <= thresh {
+            best_bytes = move opt_ai
+            mode = "gif-lossy-snap"
+            used_auto = true
+            note = "gif lossy snap ${orig_nf}->${nf_ai}f (gct=${gct_ai}c)"
+        }
+    }
+
+    let final_bytes = best_bytes.len()
+    OptimizeSummary {
+        bytes: move best_bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes,
+        final_bytes,
+        mode: move mode,
+        filter_name: "wildcard-LZW",
+        palette_order: "freq-GCT+delta-LCT",
+        color_type: 3u8,
+        bit_depth: 8u8,
+        palette_colors: gct_ll,
+        used_auto_index: used_auto,
+        auto_index_note: move note,
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+/// Lossless cross-format conversion: GIF -> optimized APNG (or static PNG if 1 frame!).
+pub fn convert_gif_to_apng(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    let dec = decode_gif(input_bytes)?
+    let orig_nf = dec.frames.len()
+    let deduped = dedup_apng_frames(dec.frames.view_of())
+    let plays = dec.loop_count ?? 0u32
+    if deduped.len() == 1u64 {
+        let src = image.Image { w: dec.w, h: dec.h, pixels: deduped[0u64].rgba.view_of().to_vec() }
+        let raw_png = image.png_encode(src) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "failed encoding static frame" }
+        }
+        let s = optimize_png(raw_png.view_of(), options)?
+        return OptimizeSummary {
+            bytes: move s.bytes,
+            orig_bytes: input_bytes.len(),
+            lossless_bytes: s.final_bytes,
+            final_bytes: s.final_bytes,
+            mode: "gif->png",
+            filter_name: move s.filter_name,
+            palette_order: move s.palette_order,
+            color_type: s.color_type,
+            bit_depth: s.bit_depth,
+            palette_colors: s.palette_colors,
+            used_auto_index: s.used_auto_index,
+            auto_index_note: "gif(${orig_nf}f)->static png",
+            quality: s.quality,
+        }
+    }
+    let (bytes, fmt, nf) = encode_apng_pipeline(dec.w, dec.h, plays, deduped.view_of(), [], options)
+    let flen = bytes.len()
+    OptimizeSummary {
+        bytes: move bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: "gif->apng",
+        filter_name: "per-frame",
+        palette_order: fmt.palette_order_name.clone(),
+        color_type: fmt.color_type,
+        bit_depth: fmt.bit_depth,
+        palette_colors: fmt.palette.len(),
+        used_auto_index: false,
+        auto_index_note: "gif->apng lossless ${orig_nf}->${nf}f",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+/// Cross-format conversion: APNG/PNG -> multi-pass optimized GIF!
+pub fn convert_png_to_gif(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    let hdr = probe_png_header(input_bytes)?
+    if hdr.is_apng {
+        let dec = decode_apng(input_bytes)?
+        let orig_nf = dec.frames.len()
+        let (bytes, nf, gct_c) = encode_frames_as_gif(
+            dec.w,
+            dec.h,
+            .Some(dec.num_plays),
+            dec.frames.view_of(),
+            options.auto_index,
+            options.auto_index_cfg,
+        )
+        let flen = bytes.len()
+        return OptimizeSummary {
+            bytes: move bytes,
+            orig_bytes: input_bytes.len(),
+            lossless_bytes: flen,
+            final_bytes: flen,
+            mode: "apng->gif",
+            filter_name: "wildcard-LZW",
+            palette_order: "freq-GCT+delta-LCT",
+            color_type: 3u8,
+            bit_depth: 8u8,
+            palette_colors: gct_c,
+            used_auto_index: true,
+            auto_index_note: "apng->gif ${orig_nf}->${nf}f (gct=${gct_c}c)",
+            quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+        }
+    }
+    let dec = decode_png_rgba(input_bytes)?
+    let frames: Vec<ApngFrame> = [ApngFrame { rgba: move dec.pixels, delay_num: 0u16, delay_den: 100u16 }]
+    let (bytes, _, gct_c) = encode_frames_as_gif(dec.w, dec.h, .None, frames.view_of(), options.auto_index, options.auto_index_cfg)
+    let flen = bytes.len()
+    OptimizeSummary {
+        bytes: move bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: "png->gif",
+        filter_name: "wildcard-LZW",
+        palette_order: "freq-GCT",
+        color_type: 3u8,
+        bit_depth: 8u8,
+        palette_colors: gct_c,
+        used_auto_index: true,
+        auto_index_note: "png->gif (gct=${gct_c}c)",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+/// Verify frame-by-frame lossless roundtrip between two GIFs (after deduping identical consecutive frames).
+pub fn verify_lossless_gif(orig_bytes: [u8], opt_bytes: [u8]) -> bool fails { PngOptError } {
+    let a = decode_gif(orig_bytes)?
+    let b = decode_gif(opt_bytes)?
+    let ad = dedup_apng_frames(a.frames.view_of())
+    let bd = dedup_apng_frames(b.frames.view_of())
+    if a.w != b.w || a.h != b.h || ad.len() != bd.len() {
+        return false
+    }
+    for i in 0..ad.len() {
+        if !pixels_visually_eq(ad[i].rgba.view_of(), bd[i].rgba.view_of()) {
+            return false
+        }
+        let a_cs = (ad[i].delay_num.to_u64() * 100u64) / (if ad[i].delay_den == 0u16 { 100u64 } else { ad[i].delay_den.to_u64() })
+        let b_cs = (bd[i].delay_num.to_u64() * 100u64) / (if bd[i].delay_den == 0u16 { 100u64 } else { bd[i].delay_den.to_u64() })
+        if a_cs != b_cs {
+            return false
+        }
+    }
+    true
+}
+
+test "gif wildcard lzw roundtrip via image.gif_open" {
+    // 2-frame 8x8 synthetic animation: frame 0 solid blue, frame 1 draws red 2x2 center square
+    let w: u32 = 8u32
+    let h: u32 = 8u32
+    let f0: Vec<u8> = Vec.filled(64u64 * 4u64, 0u8)
+    let f1: Vec<u8> = Vec.filled(64u64 * 4u64, 0u8)
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let p = (y * 8u64 + x) * 4u64
+            f0[p] = 20u8; f0[p + 1u64] = 80u8; f0[p + 2u64] = 200u8; f0[p + 3u64] = 255u8
+            if x >= 3u64 && x <= 4u64 && y >= 3u64 && y <= 4u64 {
+                f1[p] = 220u8; f1[p + 1u64] = 30u8; f1[p + 2u64] = 40u8; f1[p + 3u64] = 255u8
+            } else {
+                f1[p] = 20u8; f1[p + 1u64] = 80u8; f1[p + 2u64] = 200u8; f1[p + 3u64] = 255u8
+            }
+        }
+    }
+    let frames: Vec<ApngFrame> = [
+        ApngFrame { rgba: f0.view_of().to_vec(), delay_num: 10u16, delay_den: 100u16 },
+        ApngFrame { rgba: f1.view_of().to_vec(), delay_num: 20u16, delay_den: 100u16 },
+    ]
+    provide { std.tasks.Tasks.Deterministic } {
+        let (gif_bytes, nf, _) = encode_frames_as_gif(w, h, .Some(0u32), frames.view_of(), false, default_auto_index_config())
+        assert nf == 2u64
+        let dec = decode_gif(gif_bytes.view_of()) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert dec.frames.len() == 2u64
+        assert pixels_visually_eq(f0.view_of(), dec.frames[0u64].rgba.view_of())
+        assert pixels_visually_eq(f1.view_of(), dec.frames[1u64].rgba.view_of())
+    }
+}

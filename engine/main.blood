@@ -1,0 +1,131 @@
+namespace skissa_png
+
+priv fn color_type_label(ct: u8) -> str {
+    if ct == 0u8 {
+        "Gray"
+    } else if ct == 2u8 {
+        "RGB"
+    } else if ct == 3u8 {
+        "Indexed"
+    } else if ct == 4u8 {
+        "GrayA"
+    } else {
+        "RGBA"
+    }
+}
+
+priv fn pct_str(saved: i64, orig: u64) -> str {
+    if orig == 0u64 {
+        return "0.0%"
+    }
+    let tenths = (saved * 1000i64) / orig.to_i64()
+    let neg = tenths < 0i64
+    let abs_t = if neg { -tenths } else { tenths }
+    let whole = abs_t / 10i64
+    let frac = abs_t % 10i64
+    if neg {
+        "-${whole}.${frac}%"
+    } else {
+        "${whole}.${frac}%"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: skissa_png <in.png> <out.png> [--auto-index] [--strip] [--fast|--balanced|--max] [--verify]")
+        return 2u8
+    }
+
+    let in_path: str = ""
+    let out_path: str = ""
+    let opts = default_options()
+    let do_verify = false
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--auto-index" {
+            opts.auto_index = true
+        } else if a == "--auto-index-lossy" {
+            opts.auto_index = true
+            opts.auto_index_cfg = aggressive_auto_index_config()
+        } else if a == "--strip" {
+            opts.keep_color_chunks = false
+        } else if a == "--fast" {
+            opts.effort = 0u8
+        } else if a == "--balanced" {
+            opts.effort = 1u8
+        } else if a == "--max" {
+            opts.effort = 2u8
+        } else if a == "--verify" {
+            do_verify = true
+        } else if in_path.is_empty() {
+            in_path = a.clone()
+        } else if out_path.is_empty() {
+            out_path = a.clone()
+        }
+    }
+
+    if in_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("error: expected <in.png> and <out.png>")
+        return 2u8
+    }
+
+    let input = std.sys.Fs.read(in_path)?
+    let in_is_gif = is_gif_bytes(input.view_of())
+    let out_lower = std.text.ascii_lower_str(out_path)
+    let want_gif = out_lower.ends_with(".gif")
+    let want_png = out_lower.ends_with(".png") || out_lower.ends_with(".apng")
+
+    let res = provide { std.tasks.PoolTasks } {
+        try {
+            if in_is_gif && want_png {
+                convert_gif_to_apng(input.view_of(), opts)?
+            } else if in_is_gif {
+                optimize_gif(input.view_of(), opts)?
+            } else if want_gif {
+                convert_png_to_gif(input.view_of(), opts)?
+            } else {
+                optimize_png(input.view_of(), opts)?
+            }
+        } catch {
+            PngOptError.DecodeFailed { msg } => {
+                std.sys.Stdio.eprintln("decode error: $msg")
+                return 1u8
+            }
+            PngOptError.InvalidDimensions => {
+                std.sys.Stdio.eprintln("invalid image dimensions")
+                return 1u8
+            }
+            PngOptError.UnsupportedApng => {
+                std.sys.Stdio.eprintln("unsupported animated PNG (acTL chunk present)")
+                return 3u8
+            }
+        }
+    }
+
+    if do_verify && !res.used_auto_index {
+        let ok = if in_is_gif && !want_png {
+            verify_lossless_gif(input.view_of(), res.bytes.view_of()) catch { _ => false }
+        } else if !in_is_gif && !want_gif {
+            verify_lossless_png(input.view_of(), res.bytes.view_of()) catch { _ => false }
+        } else {
+            true
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("CRITICAL: lossless verification failed!")
+            return 1u8
+        }
+    }
+
+    std.sys.Fs.write(out_path, res.bytes.view_of().to_vec())?
+
+    let saved = res.orig_bytes.to_i64() - res.final_bytes.to_i64()
+    let pct = pct_str(saved, res.orig_bytes)
+    let ct = color_type_label(res.color_type)
+    let pal_info = if res.color_type == 3u8 { " (${res.palette_colors}c, ${res.palette_order})" } else { "" }
+    std.sys.Stdio.write_out(
+        "${in_path}: ${res.orig_bytes} -> ${res.final_bytes} B (${pct} saved) | ${res.mode} | ${ct} ${res.bit_depth}bpp${pal_info} | filter=${res.filter_name} | auto=${res.auto_index_note}\n"
+    )?
+    0u8
+}

@@ -1,0 +1,194 @@
+namespace skissa_png
+
+@derive(Copy, Eq, Show)
+pub struct OklabA {
+    pub l: f64,
+    pub a: f64,
+    pub b: f64,
+    pub alpha: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QualityReport {
+    pub global_rmse: f64,
+    pub worst_block_de: f64,
+    pub p999_de: f64,
+    pub max_pixel_de: f64,
+}
+
+pub fn build_srgb_lut() -> Vec<f64> {
+    let lut: Vec<f64> = Vec.filled(256u64, 0.0)
+    for i in 0..256u64 {
+        let s = i.to_f64() / 255.0
+        if s <= 0.04045 {
+            lut[i] = s / 12.92
+        } else {
+            let base = (s + 0.055) / 1.055
+            // base^2.4 = exp(2.4 * ln(base))
+            lut[i] = std.f64.exp(2.4 * std.f64.ln(base))
+        }
+    }
+    lut
+}
+
+pub fn linear_to_srgb_u8(x: f64) -> u8 {
+    let c = std.f64.clamp(x, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * std.f64.exp((1.0 / 2.4) * std.f64.ln(c)) - 0.055
+    }
+    let v = std.f64.clamp(s * 255.0 + 0.5, 0.0, 255.0)
+    v.to_u64().to_u8()
+}
+
+pub fn linear_rgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let l_ = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m_ = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s_ = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    let a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    let bk = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    (l, a, bk)
+}
+
+pub fn rgba_to_oklaba(r: u8, g: u8, b: u8, a: u8, lut: [f64]) -> OklabA {
+    let af = a.to_f64() / 255.0
+    // Premultiply in linear space so alpha=0 pixels map cleanly to origin
+    let lr = lut[r.to_u64()] * af
+    let lg = lut[g.to_u64()] * af
+    let lb = lut[b.to_u64()] * af
+    let (ol, oa, ob) = linear_rgb_to_oklab(lr, lg, lb)
+    OklabA { l: ol, a: oa, b: ob, alpha: af }
+}
+
+pub fn oklaba_dist_sq(p: OklabA, q: OklabA) -> f64 {
+    let dl = p.l - q.l
+    let da = p.a - q.a
+    let db = p.b - q.b
+    let dal = p.alpha - q.alpha
+    dl * dl + da * da + db * db + dal * dal
+}
+
+/// Perceptual pixel error evaluating alpha-blended appearance over both dark and light backgrounds.
+pub fn pixel_oklab_de_sq(
+    r1: u8, g1: u8, b1: u8, a1: u8,
+    r2: u8, g2: u8, b2: u8, a2: u8,
+    lut: [f64],
+) -> f64 {
+    if a1 == 0u8 && a2 == 0u8 {
+        return 0.0
+    }
+    if r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2 {
+        return 0.0
+    }
+    let af1 = a1.to_f64() / 255.0
+    let af2 = a2.to_f64() / 255.0
+    let lr1 = lut[r1.to_u64()]
+    let lg1 = lut[g1.to_u64()]
+    let lb1 = lut[b1.to_u64()]
+    let lr2 = lut[r2.to_u64()]
+    let lg2 = lut[g2.to_u64()]
+    let lb2 = lut[b2.to_u64()]
+
+    if a1 == 255u8 && a2 == 255u8 {
+        let (l1, oa1, ob1) = linear_rgb_to_oklab(lr1, lg1, lb1)
+        let (l2, oa2, ob2) = linear_rgb_to_oklab(lr2, lg2, lb2)
+        let dl = l1 - l2
+        let da = oa1 - oa2
+        let db = ob1 - ob2
+        return dl * dl + da * da + db * db
+    }
+
+    // Composite over black (0) and white (1) and take worst case for UI light/dark safety
+    let (l1d, a1d, b1d) = linear_rgb_to_oklab(lr1 * af1, lg1 * af1, lb1 * af1)
+    let (l2d, a2d, b2d) = linear_rgb_to_oklab(lr2 * af2, lg2 * af2, lb2 * af2)
+    let d_dark = (l1d - l2d) * (l1d - l2d) + (a1d - a2d) * (a1d - a2d) + (b1d - b2d) * (b1d - b2d)
+
+    let inv1 = 1.0 - af1
+    let inv2 = 1.0 - af2
+    let (l1w, a1w, b1w) = linear_rgb_to_oklab(lr1 * af1 + inv1, lg1 * af1 + inv1, lb1 * af1 + inv1)
+    let (l2w, a2w, b2w) = linear_rgb_to_oklab(lr2 * af2 + inv2, lg2 * af2 + inv2, lb2 * af2 + inv2)
+    let d_light = (l1w - l2w) * (l1w - l2w) + (a1w - a2w) * (a1w - a2w) + (b1w - b2w) * (b1w - b2w)
+
+    if d_dark > d_light { d_dark } else { d_light }
+}
+
+/// Evaluate global RMSE, worst 8x8 local block RMSE, 99.9th-percentile pixel ΔE, and max pixel ΔE.
+pub fn evaluate_quality(orig: [u8], cand: [u8], w: u64, h: u64, lut: [f64]) -> QualityReport {
+    let npix = w * h
+    let total_sq: f64 = 0.0
+    let max_sq: f64 = 0.0
+
+    // Histogram of ΔE in 0.001 buckets (0..1000) for exact fast p99.9 computation
+    let hist: Vec<u64> = Vec.filled(1001u64, 0u64)
+
+    let bx_count = (w + 7u64) / 8u64
+    let by_count = (h + 7u64) / 8u64
+    let nblocks = bx_count * by_count
+    let block_sq: Vec<f64> = Vec.filled(nblocks, 0.0)
+    let block_cnt: Vec<u64> = Vec.filled(nblocks, 0u64)
+
+    for y in 0..h {
+        let by = y / 8u64
+        for x in 0..w {
+            let idx = (y * w + x) * 4u64
+            let d2 = pixel_oklab_de_sq(
+                orig[idx], orig[idx + 1u64], orig[idx + 2u64], orig[idx + 3u64],
+                cand[idx], cand[idx + 1u64], cand[idx + 2u64], cand[idx + 3u64],
+                lut,
+            )
+            total_sq += d2
+            if d2 > max_sq {
+                max_sq = d2
+            }
+            let bi = by * bx_count + (x / 8u64)
+            block_sq[bi] = block_sq[bi] + d2
+            block_cnt[bi] = block_cnt[bi] + 1u64
+
+            let de = std.f64.sqrt(d2)
+            let bucket = (de * 1000.0).to_u64()
+            let bclamped = if bucket > 1000u64 { 1000u64 } else { bucket }
+            hist[bclamped] = hist[bclamped] + 1u64
+        }
+    }
+
+    let worst_block_sq: f64 = 0.0
+    for bi in 0..nblocks {
+        if block_cnt[bi] > 0u64 {
+            let mean_sq = block_sq[bi] / block_cnt[bi].to_f64()
+            if mean_sq > worst_block_sq {
+                worst_block_sq = mean_sq
+            }
+        }
+    }
+
+    let target = (npix * 999u64) / 1000u64
+    let acc: u64 = 0u64
+    let p999_bucket: u64 = 0u64
+    for b in 0..1001u64 {
+        acc += hist[b]
+        if acc >= target {
+            p999_bucket = b
+            break
+        }
+    }
+
+    let global_rmse = if npix > 0u64 { std.f64.sqrt(total_sq / npix.to_f64()) } else { 0.0 }
+    QualityReport {
+        global_rmse,
+        worst_block_de: std.f64.sqrt(worst_block_sq),
+        p999_de: p999_bucket.to_f64() / 1000.0,
+        max_pixel_de: std.f64.sqrt(max_sq),
+    }
+}
+
+test "oklab identity and transparent zero" {
+    let lut = build_srgb_lut()
+    let d_same = pixel_oklab_de_sq(120u8, 64u8, 200u8, 255u8, 120u8, 64u8, 200u8, 255u8, lut.view_of())
+    assert d_same == 0.0
+    let d_trans = pixel_oklab_de_sq(255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 128u8, 0u8, lut.view_of())
+    assert d_trans == 0.0
+    let d_bw = pixel_oklab_de_sq(0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, lut.view_of())
+    assert d_bw > 0.95 && d_bw < 1.05
+}

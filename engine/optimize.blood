@@ -1,0 +1,951 @@
+namespace skissa_png
+
+@derive(Copy)
+pub struct OptimizeOptions {
+    pub auto_index: bool,
+    pub keep_color_chunks: bool,
+    pub effort: u8, // 0 = fast (stdlib deflate9), 1 = balanced (opt 8 iters), 2 = max (opt 15 iters)
+    pub auto_index_cfg: AutoIndexConfig,
+}
+
+pub fn default_options() -> OptimizeOptions {
+    OptimizeOptions {
+        auto_index: false,
+        keep_color_chunks: true,
+        effort: 2u8,
+        auto_index_cfg: default_auto_index_config(),
+    }
+}
+
+pub struct OptimizeSummary {
+    pub bytes: Vec<u8>,
+    pub orig_bytes: u64,
+    pub lossless_bytes: u64,
+    pub final_bytes: u64,
+    pub mode: str,
+    pub filter_name: str,
+    pub palette_order: str,
+    pub color_type: u8,
+    pub bit_depth: u8,
+    pub palette_colors: u64,
+    pub used_auto_index: bool,
+    pub auto_index_note: str,
+    pub quality: QualityReport,
+}
+
+priv struct CandidateSpec {
+    raw: Vec<u8>,
+    row_bytes: u64,
+    bpp: u64,
+    bit_depth: u8,
+    color_type: u8,
+    plte: Vec<u8>,
+    trns: Vec<u8>,
+    palette_order: str,
+    palette_colors: u64,
+}
+
+priv struct JobScore {
+    fast_size: u64,
+    spec_idx: u64,
+    strat_idx: u64,
+    filtered: Vec<u8>,
+}
+
+priv struct FinalistResult {
+    png: Vec<u8>,
+    filter_name: str,
+    palette_order: str,
+    color_type: u8,
+    bit_depth: u8,
+    palette_colors: u64,
+}
+
+priv fn filter_label(s: FilterStrategy) -> str {
+    match s {
+        .FixedNone => "None",
+        .FixedSub => "Sub",
+        .FixedUp => "Up",
+        .FixedAvg => "Avg",
+        .FixedPaeth => "Paeth",
+        .MinSum => "MinSum",
+        .Entropy => "Entropy",
+        .Bigrams => "Bigrams",
+        .BigEnt => "BigEnt",
+        .LzCost => "LzCost",
+        .BruteDeflate => "BruteDeflate",
+    }
+}
+
+priv fn make_indexed_specs(img: IndexedImage) -> Vec<CandidateSpec> {
+    let specs: Vec<CandidateSpec> = []
+    let k = img.palette.len()
+
+    let orders: Vec<(str, Vec<u64>)> = [
+        ("Spatial-tRNS", order_by_spatial_adjacency(img, true)),
+        ("Spatial-Pure", order_by_spatial_adjacency(img, false)),
+        ("Luminance", order_by_luminance(img)),
+        ("Frequency", order_by_frequency(img)),
+    ]
+
+    for oi in 0..orders.len() {
+        let name = orders[oi].0.clone()
+        let reordered = reorder_indexed(img, orders[oi].1.view_of())
+        let chunks = build_palette_chunks(reordered.palette.view_of())
+        let min_bd = chunks.bit_depth
+
+        let (packed, rb) = pack_subbyte_rows(reordered.indices.view_of(), reordered.w, reordered.h, min_bd)
+        specs.push(CandidateSpec {
+            raw: move packed,
+            row_bytes: rb,
+            bpp: 1u64,
+            bit_depth: min_bd,
+            color_type: 3u8,
+            plte: chunks.plte.view_of().to_vec(),
+            trns: chunks.trns.view_of().to_vec(),
+            palette_order: name.clone(),
+            palette_colors: k,
+        })
+
+        if min_bd < 8u8 {
+            specs.push(CandidateSpec {
+                raw: reordered.indices.view_of().to_vec(),
+                row_bytes: reordered.w,
+                bpp: 1u64,
+                bit_depth: 8u8,
+                color_type: 3u8,
+                plte: move chunks.plte,
+                trns: move chunks.trns,
+                palette_order: name,
+                palette_colors: k,
+            })
+        }
+    }
+    specs
+}
+
+priv fn score_and_finalize(
+    specs: [CandidateSpec],
+    w: u32,
+    h: u32,
+    color_chunks: [RawChunk],
+    options: OptimizeOptions,
+    top_k: u64,
+) -> (Vec<u8>, str, str, u8, u8, u64) needs { std.tasks.Tasks } {
+    let strategies: [FilterStrategy; 11] = [
+        .FixedNone, .FixedSub, .FixedUp, .FixedAvg, .FixedPaeth,
+        .MinSum, .Entropy, .Bigrams, .BigEnt, .LzCost, .BruteDeflate,
+    ]
+
+    // Flatten all (spec, filter_strategy) jobs and score them in parallel across all CPU cores!
+    let job_spec: Vec<u64> = []
+    let job_strat: Vec<u64> = []
+    for si in 0..specs.len() {
+        let sp = specs[si]
+        let run_brute = options.effort >= 1u8 && sp.raw.len() <= 16_000_000u64 && sp.color_type != 3u8
+        let n_strats: u64 = if run_brute { 11u64 } else { 10u64 }
+        for fi in 0..n_strats {
+            job_spec.push(si)
+            job_strat.push(fi)
+        }
+    }
+
+    let n_jobs = job_spec.len()
+    let workers = std.tasks.Tasks.width()
+    let max_c = if workers > 1u64 { workers } else { 1u64 }
+
+    let scores = std.tasks.for_n_bounded(n_jobs, max_c, { ji =>
+        let si = job_spec[ji]
+        let fi = job_strat[ji]
+        let sp = specs[si]
+        let overhead = sp.plte.len() + sp.trns.len()
+            + (if sp.plte.len() > 0u64 { 12u64 } else { 0u64 })
+            + (if sp.trns.len() > 0u64 { 12u64 } else { 0u64 })
+        let filtered = filter_image(sp.raw.view_of(), sp.row_bytes, h.to_u64(), sp.bpp, strategies[fi])
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let zbuf: Vec<u8> = []
+        let zlen = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+            filtered.view_of(),
+            9u8,
+            mut scratch,
+            mut zbuf,
+        )
+        JobScore {
+            fast_size: zlen + overhead,
+            spec_idx: si,
+            strat_idx: fi,
+            filtered: move filtered,
+        }
+    })
+
+    // Select indices of top_k smallest scores within +4% of best
+    let order: Vec<u64> = Vec.with_capacity(n_jobs)
+    for i in 0..n_jobs {
+        order.push(i)
+    }
+    // Partial selection sort for top_k
+    let pick_n = if n_jobs < top_k { n_jobs } else { top_k }
+    for i in 0..pick_n {
+        let best_j = i
+        let best_s = scores[order[i]].fast_size
+        for j in i + 1u64..n_jobs {
+            let s = scores[order[j]].fast_size
+            if s < best_s {
+                best_s = s
+                best_j = j
+            }
+        }
+        let tmp = order[i]
+        order[i] = order[best_j]
+        order[best_j] = tmp
+    }
+
+    let best_fast = scores[order[0u64]].fast_size
+    let prune_limit = best_fast + (best_fast / 25u64) + 256u64
+    let fin_indices: Vec<u64> = []
+    for i in 0..pick_n {
+        let idx = order[i]
+        if scores[idx].fast_size <= prune_limit {
+            fin_indices.push(idx)
+        }
+    }
+
+    let (iters, chain, blocks): (u64, u64, u64) = if options.effort == 0u8 {
+        (0u64, 0u64, 1u64)
+    } else if options.effort == 1u8 {
+        (8u64, 128u64, 8u64)
+    } else {
+        (15u64, 256u64, 12u64)
+    }
+
+    // Run optimal DEFLATE on all passing finalists in parallel!
+    let results = std.tasks.for_n_bounded(fin_indices.len(), max_c, { ki =>
+        let idx = fin_indices[ki]
+        let sc = scores[idx]
+        let sp = specs[sc.spec_idx]
+        let z_fast = std.compress.deflate.deflate_zlib_level(sc.filtered.view_of(), 9u8)
+        let best_z: Vec<u8> = if iters > 0u64 {
+            let z_opt = deflate_zlib_optimal(sc.filtered.view_of(), iters, chain, blocks, sp.row_bytes + 1u64)
+            if z_opt.len() < z_fast.len() { move z_opt } else { move z_fast }
+        } else {
+            move z_fast
+        }
+        let png = assemble_png(
+            w,
+            h,
+            sp.bit_depth,
+            sp.color_type,
+            sp.plte.view_of(),
+            sp.trns.view_of(),
+            best_z.view_of(),
+            color_chunks,
+            options.keep_color_chunks,
+        )
+        FinalistResult {
+            png: move png,
+            filter_name: filter_label(strategies[sc.strat_idx]),
+            palette_order: sp.palette_order.clone(),
+            color_type: sp.color_type,
+            bit_depth: sp.bit_depth,
+            palette_colors: sp.palette_colors,
+        }
+    })
+
+    let best_i: u64 = 0u64
+    let best_len: u64 = results[0u64].png.len()
+    for i in 1..results.len() {
+        if results[i].png.len() < best_len {
+            best_len = results[i].png.len()
+            best_i = i
+        }
+    }
+    let winner = results[best_i]
+    (
+        winner.png.view_of().to_vec(),
+        winner.filter_name.clone(),
+        winner.palette_order.clone(),
+        winner.color_type,
+        winner.bit_depth,
+        winner.palette_colors,
+    )
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 255u16).to_u8())
+}
+
+/// True 16-bit lossless PNG optimization (for 16-bit images that cannot losslessly collapse to 8-bit).
+priv fn optimize_png_true_16bit(
+    input_bytes: [u8],
+    d16: DecodedPng16,
+    options: OptimizeOptions,
+) -> OptimizeSummary needs { std.tasks.Tasks } {
+    let w = d16.w
+    let h = d16.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let npix = wu * hu
+
+    // Determine minimal 16-bit color type (Gray16, GrayA16, RGB16, RGBA16) + dirty-alpha cleanup
+    let all_opaque = true
+    let all_gray = true
+    match d16.color {
+        .Gray => {
+            all_opaque = true
+            all_gray = true
+        }
+        .GrayAlpha => {
+            all_gray = true
+            for i in 0..npix {
+                if d16.samples[i * 2u64 + 1u64] != 65535u16 {
+                    all_opaque = false
+                    break
+                }
+            }
+        }
+        .Rgb => {
+            all_opaque = true
+            for i in 0..npix {
+                let b = i * 3u64
+                if d16.samples[b] != d16.samples[b + 1u64] || d16.samples[b + 1u64] != d16.samples[b + 2u64] {
+                    all_gray = false
+                    break
+                }
+            }
+        }
+        .Rgba => {
+            for i in 0..npix {
+                let b = i * 4u64
+                let a = d16.samples[b + 3u64]
+                if a != 65535u16 {
+                    all_opaque = false
+                }
+                if a != 0u16 && (d16.samples[b] != d16.samples[b + 1u64] || d16.samples[b + 1u64] != d16.samples[b + 2u64]) {
+                    all_gray = false
+                }
+            }
+        }
+    }
+
+    let specs: Vec<CandidateSpec> = []
+    if all_gray && all_opaque {
+        let raw: Vec<u8> = Vec.with_capacity(npix * 2u64)
+        let ch: u64 = match d16.color {
+            .Gray => 1u64
+            .GrayAlpha => 2u64
+            .Rgb => 3u64
+            .Rgba => 4u64
+        }
+        for i in 0..npix {
+            push_u16_be(mut raw, d16.samples[i * ch])
+        }
+        specs.push(CandidateSpec {
+            raw: move raw,
+            row_bytes: wu * 2u64,
+            bpp: 2u64,
+            bit_depth: 16u8,
+            color_type: 0u8,
+            plte: [],
+            trns: [],
+            palette_order: "16bit",
+            palette_colors: 0u64,
+        })
+    } else if all_gray {
+        let raw: Vec<u8> = Vec.with_capacity(npix * 4u64)
+        let ch: u64 = match d16.color {
+            .GrayAlpha => 2u64
+            _ => 4u64
+        }
+        for i in 0..npix {
+            let a = d16.samples[i * ch + ch - 1u64]
+            let v = if a == 0u16 { 0u16 } else { d16.samples[i * ch] }
+            push_u16_be(mut raw, v)
+            push_u16_be(mut raw, a)
+        }
+        specs.push(CandidateSpec {
+            raw: move raw,
+            row_bytes: wu * 4u64,
+            bpp: 4u64,
+            bit_depth: 16u8,
+            color_type: 4u8,
+            plte: [],
+            trns: [],
+            palette_order: "16bit",
+            palette_colors: 0u64,
+        })
+    } else if all_opaque {
+        let raw: Vec<u8> = Vec.with_capacity(npix * 6u64)
+        let ch: u64 = match d16.color {
+            .Rgb => 3u64
+            _ => 4u64
+        }
+        for i in 0..npix {
+            let b = i * ch
+            push_u16_be(mut raw, d16.samples[b])
+            push_u16_be(mut raw, d16.samples[b + 1u64])
+            push_u16_be(mut raw, d16.samples[b + 2u64])
+        }
+        specs.push(CandidateSpec {
+            raw: move raw,
+            row_bytes: wu * 6u64,
+            bpp: 6u64,
+            bit_depth: 16u8,
+            color_type: 2u8,
+            plte: [],
+            trns: [],
+            palette_order: "16bit",
+            palette_colors: 0u64,
+        })
+    } else {
+        let raw: Vec<u8> = Vec.with_capacity(npix * 8u64)
+        for i in 0..npix {
+            let b = i * 4u64
+            let a = d16.samples[b + 3u64]
+            if a == 0u16 {
+                push_u16_be(mut raw, 0u16)
+                push_u16_be(mut raw, 0u16)
+                push_u16_be(mut raw, 0u16)
+                push_u16_be(mut raw, 0u16)
+            } else {
+                push_u16_be(mut raw, d16.samples[b])
+                push_u16_be(mut raw, d16.samples[b + 1u64])
+                push_u16_be(mut raw, d16.samples[b + 2u64])
+                push_u16_be(mut raw, a)
+            }
+        }
+        specs.push(CandidateSpec {
+            raw: move raw,
+            row_bytes: wu * 8u64,
+            bpp: 8u64,
+            bit_depth: 16u8,
+            color_type: 6u8,
+            plte: [],
+            trns: [],
+            palette_order: "16bit",
+            palette_colors: 0u64,
+        })
+    }
+
+    let top_k: u64 = if options.effort >= 2u8 { 3u64 } else { 2u64 }
+    let (best_png, best_filter, best_order, best_ct, best_bd, best_colors) = score_and_finalize(
+        specs.view_of(),
+        w,
+        h,
+        d16.color_chunks.view_of(),
+        options,
+        top_k,
+    )
+    let mode_lbl: str = "lossless-16bit"
+    let stripped = strip_ancillary_preserve_idat(input_bytes, options.keep_color_chunks)
+    if stripped.len() < best_png.len() {
+        best_png = move stripped
+        best_filter = "orig-idat"
+        mode_lbl = if best_png.len() < input_bytes.len() { "strip-only" } else { "unchanged" }
+    }
+    if best_png.len() >= input_bytes.len() {
+        best_png = input_bytes.to_vec()
+        best_filter = "orig"
+        mode_lbl = "unchanged"
+    }
+    let final_bytes = best_png.len()
+    OptimizeSummary {
+        bytes: move best_png,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: final_bytes,
+        final_bytes,
+        mode: move mode_lbl,
+        filter_name: move best_filter,
+        palette_order: move best_order,
+        color_type: best_ct,
+        bit_depth: best_bd,
+        palette_colors: best_colors,
+        used_auto_index: false,
+        auto_index_note: "16-bit lossless preserved",
+        quality: QualityReport {
+            global_rmse: 0.0,
+            worst_block_de: 0.0,
+            p999_de: 0.0,
+            max_pixel_de: 0.0,
+        },
+    }
+}
+
+priv struct AutoIdxTrial {
+    passed: bool,
+    fast_len: u64,
+    specs: Vec<CandidateSpec>,
+    qr: QualityReport,
+}
+
+pub fn optimize_png(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    let hdr = probe_png_header(input_bytes)?
+    if hdr.is_apng {
+        return optimize_apng(input_bytes, options)?
+    }
+
+    let decoded = if hdr.bit_depth == 16u8 {
+        let d16 = decode_png_16(input_bytes)?
+        if is_16bit_reducible_to_8(d16.samples.view_of()) {
+            let rgba8 = expand_16bit_to_rgba8(d16)
+            DecodedPng {
+                w: d16.w,
+                h: d16.h,
+                pixels: move rgba8,
+                color_chunks: move d16.color_chunks,
+            }
+        } else {
+            return optimize_png_true_16bit(input_bytes, d16, options)
+        }
+    } else {
+        decode_png_rgba(input_bytes)?
+    }
+
+    let w = decoded.w
+    let h = decoded.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stats = analyze_rgba(decoded.pixels.view_of(), wu, hu)
+
+    // 1. Build lossless candidate specs
+    let lossless_specs: Vec<CandidateSpec> = []
+
+    if stats.exact_indexed is .Some(idx_img) {
+        let ispecs = make_indexed_specs(idx_img)
+        for i in 0..ispecs.len() {
+            lossless_specs.push(CandidateSpec {
+                raw: ispecs[i].raw.view_of().to_vec(),
+                row_bytes: ispecs[i].row_bytes,
+                bpp: ispecs[i].bpp,
+                bit_depth: ispecs[i].bit_depth,
+                color_type: ispecs[i].color_type,
+                plte: ispecs[i].plte.view_of().to_vec(),
+                trns: ispecs[i].trns.view_of().to_vec(),
+                palette_order: ispecs[i].palette_order.clone(),
+                palette_colors: ispecs[i].palette_colors,
+            })
+        }
+    }
+
+    if stats.all_gray && stats.all_opaque {
+        let gray = rgba_to_gray(decoded.pixels.view_of())
+        lossless_specs.push(CandidateSpec {
+            raw: move gray,
+            row_bytes: wu,
+            bpp: 1u64,
+            bit_depth: 8u8,
+            color_type: 0u8,
+            plte: [],
+            trns: [],
+            palette_order: "-",
+            palette_colors: 0u64,
+        })
+        if stats.min_gray_bit_depth < 8u8 {
+            let sub = rgba_to_gray_subbyte(decoded.pixels.view_of(), stats.min_gray_bit_depth)
+            let (packed, rb) = pack_subbyte_rows(sub.view_of(), wu, hu, stats.min_gray_bit_depth)
+            lossless_specs.push(CandidateSpec {
+                raw: move packed,
+                row_bytes: rb,
+                bpp: 1u64,
+                bit_depth: stats.min_gray_bit_depth,
+                color_type: 0u8,
+                plte: [],
+                trns: [],
+                palette_order: "gray-subbyte",
+                palette_colors: 0u64,
+            })
+        }
+    } else if stats.all_gray {
+        let clean0 = clean_dirty_alpha_zero(decoded.pixels.view_of())
+        lossless_specs.push(CandidateSpec {
+            raw: rgba_to_gray_alpha(clean0.view_of()),
+            row_bytes: wu * 2u64,
+            bpp: 2u64,
+            bit_depth: 8u8,
+            color_type: 4u8,
+            plte: [],
+            trns: [],
+            palette_order: "-",
+            palette_colors: 0u64,
+        })
+        if stats.binary_alpha {
+            if find_unused_gray_trns(decoded.pixels.view_of()) is .Some(kg) {
+                lossless_specs.push(CandidateSpec {
+                    raw: rgba_to_gray_with_trns_key(decoded.pixels.view_of(), kg),
+                    row_bytes: wu,
+                    bpp: 1u64,
+                    bit_depth: 8u8,
+                    color_type: 0u8,
+                    plte: [],
+                    trns: [0u8, kg],
+                    palette_order: "gray-trns",
+                    palette_colors: 0u64,
+                })
+            }
+        }
+    }
+
+    if stats.all_opaque {
+        lossless_specs.push(CandidateSpec {
+            raw: rgba_to_rgb(decoded.pixels.view_of()),
+            row_bytes: wu * 3u64,
+            bpp: 3u64,
+            bit_depth: 8u8,
+            color_type: 2u8,
+            plte: [],
+            trns: [],
+            palette_order: "-",
+            palette_colors: 0u64,
+        })
+    } else {
+        if stats.binary_alpha {
+            if find_unused_rgb_trns(decoded.pixels.view_of()) is .Some(rgb_key) {
+                let (kr, kg, kb) = rgb_key
+                lossless_specs.push(CandidateSpec {
+                    raw: rgba_to_rgb_with_trns_key(decoded.pixels.view_of(), kr, kg, kb),
+                    row_bytes: wu * 3u64,
+                    bpp: 3u64,
+                    bit_depth: 8u8,
+                    color_type: 2u8,
+                    plte: [],
+                    trns: [0u8, kr, 0u8, kg, 0u8, kb],
+                    palette_order: "rgb-trns",
+                    palette_colors: 0u64,
+                })
+            }
+        }
+        let clean0 = clean_dirty_alpha_zero(decoded.pixels.view_of())
+        lossless_specs.push(CandidateSpec {
+            raw: move clean0,
+            row_bytes: wu * 4u64,
+            bpp: 4u64,
+            bit_depth: 8u8,
+            color_type: 6u8,
+            plte: [],
+            trns: [],
+            palette_order: "alpha-zero",
+            palette_colors: 0u64,
+        })
+        let clean_nb = clean_dirty_alpha_neighbor(decoded.pixels.view_of(), wu, hu)
+        lossless_specs.push(CandidateSpec {
+            raw: move clean_nb,
+            row_bytes: wu * 4u64,
+            bpp: 4u64,
+            bit_depth: 8u8,
+            color_type: 6u8,
+            plte: [],
+            trns: [],
+            palette_order: "alpha-neighbor",
+            palette_colors: 0u64,
+        })
+    }
+
+    let top_k: u64 = if options.effort >= 2u8 { 3u64 } else { 2u64 }
+    let (best_png, best_filter, best_order, best_ct, best_bd, best_colors) = score_and_finalize(
+        lossless_specs.view_of(),
+        w,
+        h,
+        decoded.color_chunks.view_of(),
+        options,
+        top_k,
+    )
+    // Same-format golden rule: compare against stripped original IDAT, and never grow past input!
+    let lossless_mode: str = "lossless"
+    let stripped_orig = strip_ancillary_preserve_idat(input_bytes, options.keep_color_chunks)
+    if stripped_orig.len() < best_png.len() {
+        best_png = move stripped_orig
+        best_filter = "orig-idat"
+        best_order = "-"
+        best_ct = hdr.color_type
+        best_bd = hdr.bit_depth
+        best_colors = 0u64
+        lossless_mode = if best_png.len() < input_bytes.len() { "strip-only" } else { "unchanged" }
+    }
+    if best_png.len() >= input_bytes.len() {
+        best_png = input_bytes.to_vec()
+        best_filter = "orig"
+        best_order = "-"
+        best_ct = hdr.color_type
+        best_bd = hdr.bit_depth
+        best_colors = 0u64
+        lossless_mode = "unchanged"
+    }
+    let lossless_bytes = best_png.len()
+    let zero_q = QualityReport {
+        global_rmse: 0.0,
+        worst_block_de: 0.0,
+        p999_de: 0.0,
+        max_pixel_de: 0.0,
+    }
+
+    // 2. Optional perceptually-gated UI Auto-Index (with parallel palette-size search!)
+    let used_auto = false
+    let auto_note: str = "disabled"
+    let final_q = zero_q
+
+    if options.auto_index {
+        if stats.exact_indexed is .Some(_) {
+            auto_note = "already lossless indexed (<=256 colors)"
+        } else {
+            let lut = build_srgb_lut()
+            let flat = detect_flat_mask(decoded.pixels.view_of(), wu, hu)
+            let cfg = options.auto_index_cfg
+
+            // First check 256 colors as a quick perceptual gate
+            let pal256 = build_ui_palette(decoded.pixels.view_of(), flat.view_of(), wu, hu, 256u64, lut.view_of())
+            let idx256 = map_pixels_selective_dither(
+                decoded.pixels.view_of(),
+                flat.view_of(),
+                wu,
+                hu,
+                pal256.view_of(),
+                cfg.dither_strength,
+                lut.view_of(),
+            )
+            let recon256 = indexed_to_rgba(idx256)
+            let q256 = evaluate_quality(decoded.pixels.view_of(), recon256.view_of(), wu, hu, lut.view_of())
+
+            if !passes_quality_gate(q256, cfg) {
+                auto_note = "rejected by perceptual gate (rmse=${q256.global_rmse}, worst8x8=${q256.worst_block_de}, p999=${q256.p999_de})"
+                final_q = q256
+            } else {
+                let fast_opts = OptimizeOptions {
+                    auto_index: false,
+                    keep_color_chunks: options.keep_color_chunks,
+                    effort: 0u8,
+                    auto_index_cfg: options.auto_index_cfg,
+                }
+                let specs256 = make_indexed_specs(idx256)
+                let (fast256, _, _, _, _, _) = score_and_finalize(
+                    specs256.view_of(),
+                    w,
+                    h,
+                    decoded.color_chunks.view_of(),
+                    fast_opts,
+                    1u64,
+                )
+
+                // Evaluate smaller palette sizes [128, 64, 32, 16] in parallel!
+                let small_counts: [u64; 4] = [128u64, 64u64, 32u64, 16u64]
+                let workers = std.tasks.Tasks.width()
+                let max_c = if workers > 1u64 { workers } else { 1u64 }
+                let trials = std.tasks.for_n_bounded(4u64, max_c, { ti =>
+                    let tk = small_counts[ti]
+                    let pal = build_ui_palette(decoded.pixels.view_of(), flat.view_of(), wu, hu, tk, lut.view_of())
+                    let idx_img = map_pixels_selective_dither(
+                        decoded.pixels.view_of(),
+                        flat.view_of(),
+                        wu,
+                        hu,
+                        pal.view_of(),
+                        cfg.dither_strength,
+                        lut.view_of(),
+                    )
+                    let recon = indexed_to_rgba(idx_img)
+                    let qr = evaluate_quality(decoded.pixels.view_of(), recon.view_of(), wu, hu, lut.view_of())
+                    if !passes_quality_gate(qr, cfg) {
+                        AutoIdxTrial { passed: false, fast_len: std.u64.MAX, specs: [], qr }
+                    } else {
+                        let ispecs = make_indexed_specs(idx_img)
+                        let (fp, _, _, _, _, _) = score_and_finalize(
+                            ispecs.view_of(),
+                            w,
+                            h,
+                            decoded.color_chunks.view_of(),
+                            fast_opts,
+                            1u64,
+                        )
+                        AutoIdxTrial { passed: true, fast_len: fp.len(), specs: move ispecs, qr }
+                    }
+                })
+
+                let best_fast_len = fast256.len()
+                let best_trial_i: i64 = -1i64
+                let best_ai_q = q256
+                for ti in 0..4u64 {
+                    if trials[ti].passed && trials[ti].fast_len < best_fast_len {
+                        best_fast_len = trials[ti].fast_len
+                        best_trial_i = ti.to_i64()
+                        best_ai_q = trials[ti].qr
+                    }
+                }
+
+                let (ai_png, ai_f, ai_o, _, ai_bd, ai_c) = if best_trial_i < 0i64 {
+                    score_and_finalize(specs256.view_of(), w, h, decoded.color_chunks.view_of(), options, 2u64)
+                } else {
+                    score_and_finalize(
+                        trials[best_trial_i.to_u64()].specs.view_of(),
+                        w,
+                        h,
+                        decoded.color_chunks.view_of(),
+                        options,
+                        2u64,
+                    )
+                }
+
+                let threshold_bytes = (lossless_bytes.to_f64() * (1.0 - cfg.min_savings_ratio)).to_u64()
+                if ai_png.len() <= threshold_bytes {
+                    best_png = move ai_png
+                    best_filter = move ai_f
+                    best_order = move ai_o
+                    best_ct = 3u8
+                    best_bd = ai_bd
+                    best_colors = ai_c
+                    used_auto = true
+                    final_q = best_ai_q
+                    auto_note = "accepted (${ai_c} colors, ${ai_bd}-bit, rmse=${best_ai_q.global_rmse}, worst8x8=${best_ai_q.worst_block_de})"
+                } else {
+                    auto_note = "passed quality but saved <15% vs lossless (${ai_png.len()} vs ${lossless_bytes}), kept lossless"
+                    final_q = best_ai_q
+                }
+            }
+        }
+    }
+
+    let final_bytes = best_png.len()
+    OptimizeSummary {
+        bytes: move best_png,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes,
+        final_bytes,
+        mode: if used_auto { "auto-index" } else { lossless_mode },
+        filter_name: move best_filter,
+        palette_order: move best_order,
+        color_type: best_ct,
+        bit_depth: best_bd,
+        palette_colors: best_colors,
+        used_auto_index: used_auto,
+        auto_index_note: move auto_note,
+        quality: final_q,
+    }
+}
+
+priv fn expand_16bit_to_rgba16(img: DecodedPng16) -> Vec<u16> {
+    let npix = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u16> = Vec.with_capacity(npix * 4u64)
+    match img.color {
+        .Gray => {
+            for i in 0..npix {
+                let v = img.samples[i]
+                out.push(v); out.push(v); out.push(v); out.push(65535u16)
+            }
+        }
+        .GrayAlpha => {
+            for i in 0..npix {
+                let v = img.samples[i * 2u64]
+                let a = img.samples[i * 2u64 + 1u64]
+                out.push(v); out.push(v); out.push(v); out.push(a)
+            }
+        }
+        .Rgb => {
+            for i in 0..npix {
+                let b = i * 3u64
+                out.push(img.samples[b]); out.push(img.samples[b + 1u64]); out.push(img.samples[b + 2u64]); out.push(65535u16)
+            }
+        }
+        .Rgba => {
+            for i in 0..npix * 4u64 {
+                out.push(img.samples[i])
+            }
+        }
+    }
+    out
+}
+
+/// Verify that two PNG byte streams decode to visually identical pixels (exact for 16-bit and 8-bit when a > 0).
+pub fn verify_lossless_png(orig_png: [u8], opt_png: [u8]) -> bool fails { PngOptError } {
+    let h1 = probe_png_header(orig_png)?
+    if h1.is_apng {
+        return verify_lossless_apng(orig_png, opt_png)?
+    }
+    let h2 = probe_png_header(opt_png)?
+    if h1.w != h2.w || h1.h != h2.h {
+        return false
+    }
+    if h1.bit_depth == 16u8 && h2.bit_depth == 16u8 {
+        let a = expand_16bit_to_rgba16(decode_png_16(orig_png)?)
+        let b = expand_16bit_to_rgba16(decode_png_16(opt_png)?)
+        let npix = h1.w.to_u64() * h1.h.to_u64()
+        for i in 0..npix {
+            let p = i * 4u64
+            if a[p + 3u64] != b[p + 3u64] { return false }
+            if a[p + 3u64] != 0u16 {
+                if a[p] != b[p] || a[p + 1u64] != b[p + 1u64] || a[p + 2u64] != b[p + 2u64] {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    let a = decode_png_rgba(orig_png)?
+    let b = decode_png_rgba(opt_png)?
+    let npix = a.w.to_u64() * a.h.to_u64()
+    for i in 0..npix {
+        let p = i * 4u64
+        let aa = a.pixels[p + 3u64]
+        let ba = b.pixels[p + 3u64]
+        if aa != ba {
+            return false
+        }
+        if aa != 0u8 {
+            if a.pixels[p] != b.pixels[p]
+                || a.pixels[p + 1u64] != b.pixels[p + 1u64]
+                || a.pixels[p + 2u64] != b.pixels[p + 2u64]
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "lossless png optimization preserves every visible pixel" {
+    let w: u32 = 12u32
+    let h: u32 = 12u32
+    let px: Vec<u8> = Vec.filled(12u64 * 12u64 * 4u64, 0u8)
+    for y in 0..12u64 {
+        for x in 0..12u64 {
+            let p = (y * 12u64 + x) * 4u64
+            if x < 3u64 {
+                px[p] = (x * 50u64).to_u8()
+                px[p + 1u64] = 123u8
+                px[p + 2u64] = 77u8
+                px[p + 3u64] = 0u8
+            } else if y < 4u64 {
+                px[p] = 30u8
+                px[p + 1u64] = 100u8
+                px[p + 2u64] = 220u8
+                px[p + 3u64] = 255u8
+            } else {
+                px[p] = ((x * 20u64) & 255u64).to_u8()
+                px[p + 1u64] = ((y * 20u64) & 255u64).to_u8()
+                px[p + 2u64] = 180u8
+                px[p + 3u64] = 200u8
+            }
+        }
+    }
+    let src = image.Image { w, h, pixels: move px }
+    let raw_png: Vec<u8> = image.png_encode(src) catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+    let opts = OptimizeOptions {
+        auto_index: false,
+        keep_color_chunks: false,
+        effort: 0u8,
+        auto_index_cfg: default_auto_index_config(),
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        let res = optimize_png(raw_png.view_of(), opts) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let ok = verify_lossless_png(raw_png.view_of(), res.bytes.view_of()) catch { _ => false }
+        assert ok
+        assert res.final_bytes <= raw_png.len()
+    }
+}

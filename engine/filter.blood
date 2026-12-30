@@ -1,0 +1,477 @@
+namespace skissa_png
+
+@derive(Copy, Eq, Show)
+pub enum FilterStrategy {
+    FixedNone,
+    FixedSub,
+    FixedUp,
+    FixedAvg,
+    FixedPaeth,
+    MinSum,
+    Entropy,
+    Bigrams,
+    BigEnt,
+    LzCost,
+    BruteDeflate,
+}
+
+@overflow(wrap)
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+@overflow(wrap)
+pub fn filter_row_into(
+    ftype: u8,
+    cur: [u8],
+    prev: [u8],
+    has_prev: bool,
+    bpp: u64,
+    mut dst: [u8],
+) {
+    let row_bytes = cur.len()
+    dst[0u64] = ftype
+    if ftype == 0u8 {
+        for i in 0..row_bytes {
+            dst[i + 1u64] = cur[i]
+        }
+    } else if ftype == 1u8 {
+        for i in 0..row_bytes {
+            let left: u8 = if i >= bpp { cur[i - bpp] } else { 0u8 }
+            dst[i + 1u64] = cur[i] - left
+        }
+    } else if ftype == 2u8 {
+        if has_prev {
+            for i in 0..row_bytes {
+                dst[i + 1u64] = cur[i] - prev[i]
+            }
+        } else {
+            for i in 0..row_bytes {
+                dst[i + 1u64] = cur[i]
+            }
+        }
+    } else if ftype == 3u8 {
+        for i in 0..row_bytes {
+            let left: u16 = if i >= bpp { cur[i - bpp].to_u16() } else { 0u16 }
+            let up: u16 = if has_prev { prev[i].to_u16() } else { 0u16 }
+            let avg: u8 = ((left + up) >> 1u16).to_u8()
+            dst[i + 1u64] = cur[i] - avg
+        }
+    } else {
+        for i in 0..row_bytes {
+            let left: u8 = if i >= bpp { cur[i - bpp] } else { 0u8 }
+            let up: u8 = if has_prev { prev[i] } else { 0u8 }
+            let diag: u8 = if has_prev && i >= bpp { prev[i - bpp] } else { 0u8 }
+            let pred = paeth_predictor(left, up, diag)
+            dst[i + 1u64] = cur[i] - pred
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn unfilter_all(filtered: [u8], row_bytes: u64, h: u64, bpp: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(row_bytes * h, 0u8)
+    let stride = row_bytes + 1u64
+    for y in 0..h {
+        let src_off = y * stride
+        let ftype = filtered[src_off]
+        let dst_off = y * row_bytes
+        let has_prev = y > 0u64
+        let prev_off = if has_prev { (y - 1u64) * row_bytes } else { 0u64 }
+        for i in 0..row_bytes {
+            let raw = filtered[src_off + 1u64 + i]
+            let left: u8 = if i >= bpp { out[dst_off + i - bpp] } else { 0u8 }
+            let up: u8 = if has_prev { out[prev_off + i] } else { 0u8 }
+            let diag: u8 = if has_prev && i >= bpp { out[prev_off + i - bpp] } else { 0u8 }
+            let recon: u8 = if ftype == 0u8 {
+                raw
+            } else if ftype == 1u8 {
+                raw + left
+            } else if ftype == 2u8 {
+                raw + up
+            } else if ftype == 3u8 {
+                let avg: u8 = ((left.to_u16() + up.to_u16()) >> 1u16).to_u8()
+                raw + avg
+            } else {
+                raw + paeth_predictor(left, up, diag)
+            }
+            out[dst_off + i] = recon
+        }
+    }
+    out
+}
+
+priv fn score_minsum(row: [u8]) -> u64 {
+    let sum: u64 = 0u64
+    for i in 1..row.len() {
+        let b = row[i]
+        let abs_v: u64 = if b <= 128u8 { b.to_u64() } else { (256u16 - b.to_u16()).to_u64() }
+        sum += abs_v
+    }
+    sum
+}
+
+priv fn score_entropy_bits(row: [u8], freq: [u64], total: u64) -> f64 {
+    // Incremental cross-entropy estimate using global byte counts + Laplace smoothing
+    let denom = (total + 256u64).to_f64()
+    let log_denom = std.f64.ln(denom)
+    let cost: f64 = 0.0
+    for i in 1..row.len() {
+        let c = (freq[row[i].to_u64()] + 1u64).to_f64()
+        cost += log_denom - std.f64.ln(c)
+    }
+    cost
+}
+
+priv fn score_bigent(row: [u8], big_freq: [u32], total_bigs: u64) -> f64 {
+    // Incremental bigram cross-entropy (like oxipng's BigEnt — captures RGB channel pair correlations!)
+    if row.len() < 3u64 {
+        return 0.0
+    }
+    let denom = (total_bigs + 65536u64).to_f64()
+    let log_denom = std.f64.ln(denom)
+    let cost: f64 = 0.0
+    for i in 1..row.len() - 1u64 {
+        let key = (row[i].to_u64() << 8u64) | row[i + 1u64].to_u64()
+        let c = (big_freq[key].to_u64() + 1u64).to_f64()
+        cost += log_denom - std.f64.ln(c)
+    }
+    cost
+}
+
+priv fn score_bigrams(row: [u8], mut seen: [u32], stamp: u32) -> u64 {
+    let distinct: u64 = 0u64
+    if row.len() < 3u64 {
+        return 0u64
+    }
+    for i in 1..row.len() - 1u64 {
+        let key = (row[i].to_u64() << 8u64) | row[i + 1u64].to_u64()
+        if seen[key] != stamp {
+            seen[key] = stamp
+            distinct += 1u64
+        }
+    }
+    distinct
+}
+
+@overflow(wrap)
+priv fn hash3(a: u8, b: u8, c: u8) -> u64 {
+    let v: u32 = (a.to_u32() << 16u32) | (b.to_u32() << 8u32) | c.to_u32()
+    ((v * 2654435761u32) >> 18u32).to_u64() & 16383u64
+}
+
+/// Score a candidate filtered row against live LZ77 hash window + running literal frequencies.
+priv fn score_lz_row(
+    cand: [u8],
+    out: [u8],
+    out_len: u64,
+    head: [u64],
+    freq: [u64],
+    total_lits: u64,
+) -> u64 {
+    let n = cand.len()
+    let cost: u64 = 0u64
+    let i: u64 = 0u64
+    // Quick log2 proxy via integer buckets for literal cost (scaled by 16)
+    let base_tot = total_lits + 256u64
+    while i < n {
+        let matched: u64 = 0u64
+        // Check run-length match inside candidate itself first (distance 1)
+        if i > 0u64 && i + 2u64 < n && cand[i] == cand[i - 1u64] && cand[i + 1u64] == cand[i] && cand[i + 2u64] == cand[i] {
+            let run: u64 = 3u64
+            let b0 = cand[i]
+            while i + run < n && run < 258u64 && cand[i + run] == b0 {
+                run += 1u64
+            }
+            matched = run
+        } else if i + 2u64 < n {
+            let h = hash3(cand[i], cand[i + 1u64], cand[i + 2u64])
+            let prev_pos = head[h]
+            if prev_pos != 0u64 {
+                let p = prev_pos - 1u64
+                if out_len >= p && (out_len + i - p) <= 32768u64 && p + 2u64 < out_len {
+                    if out[p] == cand[i] && out[p + 1u64] == cand[i + 1u64] && out[p + 2u64] == cand[i + 2u64] {
+                        let mlen: u64 = 3u64
+                        while i + mlen < n && p + mlen < out_len && mlen < 258u64 && out[p + mlen] == cand[i + mlen] {
+                            mlen += 1u64
+                        }
+                        matched = mlen
+                    }
+                }
+            }
+        }
+        if matched >= 3u64 {
+            // Typical match costs ~12-16 bits (~200 in 16x scale)
+            cost += 210u64
+            i += matched
+        } else {
+            let b = cand[i].to_u64()
+            let f = freq[b] + 1u64
+            // Approximate -16 * log2(f / base_tot)
+            let ratio = base_tot / f
+            let bits16: u64 = if ratio <= 2u64 {
+                24u64
+            } else if ratio <= 4u64 {
+                40u64
+            } else if ratio <= 8u64 {
+                56u64
+            } else if ratio <= 16u64 {
+                72u64
+            } else if ratio <= 32u64 {
+                88u64
+            } else if ratio <= 64u64 {
+                104u64
+            } else if ratio <= 128u64 {
+                120u64
+            } else {
+                136u64
+            }
+            cost += bits16
+            i += 1u64
+        }
+    }
+    cost
+}
+
+pub fn filter_image(
+    raw_pixels: [u8],
+    row_bytes: u64,
+    h: u64,
+    bpp: u64,
+    strategy: FilterStrategy,
+) -> Vec<u8> {
+    let stride = row_bytes + 1u64
+    let out: Vec<u8> = Vec.filled(stride * h, 0u8)
+
+    match strategy {
+        .FixedNone => {
+            for y in 0..h {
+                let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+                let dst = out.slice_mut(y * stride, (y + 1u64) * stride)
+                filter_row_into(0u8, cur, raw_pixels[0..0], false, bpp, mut dst)
+            }
+            return out
+        }
+        .FixedSub => {
+            for y in 0..h {
+                let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+                let dst = out.slice_mut(y * stride, (y + 1u64) * stride)
+                filter_row_into(1u8, cur, raw_pixels[0..0], false, bpp, mut dst)
+            }
+            return out
+        }
+        .FixedUp => {
+            for y in 0..h {
+                let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+                let prev = if y > 0u64 { raw_pixels[(y - 1u64) * row_bytes..y * row_bytes] } else { raw_pixels[0..0] }
+                let dst = out.slice_mut(y * stride, (y + 1u64) * stride)
+                filter_row_into(2u8, cur, prev, y > 0u64, bpp, mut dst)
+            }
+            return out
+        }
+        .FixedAvg => {
+            for y in 0..h {
+                let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+                let prev = if y > 0u64 { raw_pixels[(y - 1u64) * row_bytes..y * row_bytes] } else { raw_pixels[0..0] }
+                let dst = out.slice_mut(y * stride, (y + 1u64) * stride)
+                filter_row_into(3u8, cur, prev, y > 0u64, bpp, mut dst)
+            }
+            return out
+        }
+        .FixedPaeth => {
+            for y in 0..h {
+                let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+                let prev = if y > 0u64 { raw_pixels[(y - 1u64) * row_bytes..y * row_bytes] } else { raw_pixels[0..0] }
+                let dst = out.slice_mut(y * stride, (y + 1u64) * stride)
+                filter_row_into(4u8, cur, prev, y > 0u64, bpp, mut dst)
+            }
+            return out
+        }
+        _ => {}
+    }
+
+    // Adaptive per-row strategies
+    let tmp: Vec<u8> = Vec.filled(stride, 0u8)
+    let best_row: Vec<u8> = Vec.filled(stride, 0u8)
+    let freq: Vec<u64> = Vec.filled(256u64, 0u64)
+    let total_bytes: u64 = 0u64
+    let seen: Vec<u32> = if strategy == .Bigrams || strategy == .BigEnt { Vec.filled(65536u64, 0u32) } else { [] }
+    let stamp: u32 = 0u32
+    let head: Vec<u64> = if strategy == .LzCost { Vec.filled(16384u64, 0u64) } else { [] }
+
+    // For BruteDeflate: reuse zero-alloc deflate scratch + sliding window of previous filtered rows (~12KB context)
+    let brute_ctx_max: u64 = if stride * 6u64 < 12288u64 { stride * 6u64 } else { 12288u64 }
+    let brute_buf: Vec<u8> = if strategy == .BruteDeflate { Vec.with_capacity(brute_ctx_max + stride) } else { [] }
+    let brute_out: Vec<u8> = if strategy == .BruteDeflate { Vec.with_capacity(brute_ctx_max + stride + 64u64) } else { [] }
+    let brute_scratch = std.compress.deflate.CompressScratch.new()
+
+    for y in 0..h {
+        let cur = raw_pixels[y * row_bytes..(y + 1u64) * row_bytes]
+        let has_prev = y > 0u64
+        let prev = if has_prev { raw_pixels[(y - 1u64) * row_bytes..y * row_bytes] } else { raw_pixels[0..0] }
+        let out_pos = y * stride
+
+        let best_score_u: u64 = std.u64.MAX
+        let best_score_f: f64 = std.f64.INFINITY
+
+        // Prepare sliding context prefix once per scanline for BruteDeflate
+        let ctx_start: u64 = if out_pos > brute_ctx_max { out_pos - brute_ctx_max } else { 0u64 }
+        let ctx_len: u64 = out_pos - ctx_start
+
+        for f in 0..5u64 {
+            let ftype = f.to_u8()
+            let tview = tmp.slice_mut(0u64, stride)
+            filter_row_into(ftype, cur, prev, has_prev, bpp, mut tview)
+
+            let better = match strategy {
+                .MinSum => {
+                    let sc = score_minsum(tmp.view_of())
+                    if sc < best_score_u {
+                        best_score_u = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .Entropy => {
+                    let sc = score_entropy_bits(tmp.view_of(), freq.view_of(), total_bytes)
+                    if sc < best_score_f {
+                        best_score_f = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .Bigrams => {
+                    stamp += 1u32
+                    let sview = seen.slice_mut(0u64, 65536u64)
+                    let sc = score_bigrams(tmp.view_of(), mut sview, stamp)
+                    if sc < best_score_u {
+                        best_score_u = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .BigEnt => {
+                    let sc = score_bigent(tmp.view_of(), seen.view_of(), total_bytes)
+                    if sc < best_score_f {
+                        best_score_f = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .LzCost => {
+                    let sc = score_lz_row(
+                        tmp.view_of(),
+                        out.view_of(),
+                        out_pos,
+                        head.view_of(),
+                        freq.view_of(),
+                        total_bytes,
+                    )
+                    if sc < best_score_u {
+                        best_score_u = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .BruteDeflate => {
+                    brute_buf.clear()
+                    for ci in 0..ctx_len {
+                        brute_buf.push(out[ctx_start + ci])
+                    }
+                    for ci in 0..stride {
+                        brute_buf.push(tmp[ci])
+                    }
+                    brute_out.clear()
+                    let sc = std.compress.deflate.deflate_level_with_scratch_into(
+                        brute_buf.view_of(),
+                        3u8,
+                        mut brute_scratch,
+                        mut brute_out,
+                    )
+                    if sc < best_score_u {
+                        best_score_u = sc
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+
+            if better {
+                for k in 0..stride {
+                    best_row[k] = tmp[k]
+                }
+            }
+        }
+
+        // Commit winning row to out
+        for k in 0..stride {
+            out[out_pos + k] = best_row[k]
+        }
+
+        // Update incremental stats
+        if strategy == .Entropy || strategy == .LzCost {
+            for k in 1..stride {
+                let b = best_row[k].to_u64()
+                freq[b] = freq[b] + 1u64
+            }
+            total_bytes += row_bytes
+        }
+        if strategy == .BigEnt && stride >= 3u64 {
+            for k in 1..stride - 1u64 {
+                let key = (best_row[k].to_u64() << 8u64) | best_row[k + 1u64].to_u64()
+                seen[key] = seen[key] + 1u32
+            }
+            total_bytes += stride - 2u64
+        }
+        if strategy == .LzCost && stride >= 3u64 {
+            for k in 0..stride - 2u64 {
+                let hval = hash3(best_row[k], best_row[k + 1u64], best_row[k + 2u64])
+                head[hval] = out_pos + k + 1u64
+            }
+        }
+    }
+    out
+}
+
+test "all filter strategies roundtrip property" (seed: u64, mut random: std.Tape) {
+    let w = 1u64 + random.pick(24u64)
+    let h = 1u64 + random.pick(16u64)
+    let bpp = 1u64 + random.pick(4u64)
+    let row_bytes = w * bpp
+    let raw: Vec<u8> = Vec.with_capacity(row_bytes * h)
+    for _ in 0..row_bytes * h {
+        raw.push(random.pick(256u64).to_u8())
+    }
+    let strategies: [FilterStrategy; 11] = [
+        .FixedNone, .FixedSub, .FixedUp, .FixedAvg, .FixedPaeth,
+        .MinSum, .Entropy, .Bigrams, .BigEnt, .LzCost, .BruteDeflate,
+    ]
+    for s in 0..11u64 {
+        let filt = filter_image(raw.view_of(), row_bytes, h, bpp, strategies[s])
+        let recon = unfilter_all(filt.view_of(), row_bytes, h, bpp)
+        assert recon.len() == raw.len()
+        for i in 0..raw.len() {
+            assert recon[i] == raw[i]
+        }
+    }
+}
