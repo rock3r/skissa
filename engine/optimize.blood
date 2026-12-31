@@ -3,7 +3,7 @@ namespace skissa_png
 @derive(Copy)
 pub struct OptimizeOptions {
     pub auto_index: bool,
-    pub keep_color_chunks: bool,
+    pub keep_meta: u8, // 0 = strip all, 1 = keep color profile (ICC/sRGB/gAMA/cHRM), 2 = keep all metadata
     pub effort: u8, // 0 = fast (stdlib deflate9), 1 = balanced (opt 8 iters), 2 = max (opt 15 iters)
     pub auto_index_cfg: AutoIndexConfig,
 }
@@ -11,7 +11,7 @@ pub struct OptimizeOptions {
 pub fn default_options() -> OptimizeOptions {
     OptimizeOptions {
         auto_index: false,
-        keep_color_chunks: true,
+        keep_meta: 1u8,
         effort: 2u8,
         auto_index_cfg: default_auto_index_config(),
     }
@@ -239,7 +239,7 @@ priv fn score_and_finalize(
             sp.trns.view_of(),
             best_z.view_of(),
             color_chunks,
-            options.keep_color_chunks,
+            options.keep_meta,
         )
         FinalistResult {
             png: move png,
@@ -437,7 +437,7 @@ priv fn optimize_png_true_16bit(
         top_k,
     )
     let mode_lbl: str = "lossless-16bit"
-    let stripped = strip_ancillary_preserve_idat(input_bytes, options.keep_color_chunks)
+    let stripped = strip_ancillary_preserve_idat(input_bytes, options.keep_meta)
     if stripped.len() < best_png.len() {
         best_png = move stripped
         best_filter = "orig-idat"
@@ -651,7 +651,7 @@ pub fn optimize_png(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
     )
     // Same-format golden rule: compare against stripped original IDAT, and never grow past input!
     let lossless_mode: str = "lossless"
-    let stripped_orig = strip_ancillary_preserve_idat(input_bytes, options.keep_color_chunks)
+    let stripped_orig = strip_ancillary_preserve_idat(input_bytes, options.keep_meta)
     if stripped_orig.len() < best_png.len() {
         best_png = move stripped_orig
         best_filter = "orig-idat"
@@ -711,7 +711,7 @@ pub fn optimize_png(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
             } else {
                 let fast_opts = OptimizeOptions {
                     auto_index: false,
-                    keep_color_chunks: options.keep_color_chunks,
+                    keep_meta: options.keep_meta,
                     effort: 0u8,
                     auto_index_cfg: options.auto_index_cfg,
                 }
@@ -933,7 +933,7 @@ test "lossless png optimization preserves every visible pixel" {
     }
     let opts = OptimizeOptions {
         auto_index: false,
-        keep_color_chunks: false,
+        keep_meta: 0u8,
         effort: 0u8,
         auto_index_cfg: default_auto_index_config(),
     }

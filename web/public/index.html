@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#e8dfff">
-  <meta name="description" content="Compress PNG, 16-bit PNG, APNG and animated GIF files, compare results and convert formats right in your browser. No uploads.">
-  <title>Skissa — Local PNG, APNG &amp; GIF compressor</title>
+  <meta name="description" content="Compress PNG, 16-bit PNG, APNG, GIF, JPEG, WebP, SVG and Android Vector Drawables right in your browser. Convert formats locally with zero uploads.">
+  <title>Skissa — Local PNG, APNG, GIF, JPEG, WebP, SVG &amp; AVD compressor</title>
   <link rel="icon" href="./mark.svg">
   <link rel="preload" as="font" href="./fonts/lilita-one-400-latin.woff2" type="font/woff2" crossorigin>
   <link rel="preload" as="font" href="./fonts/figtree-latin.woff2" type="font/woff2" crossorigin>
@@ -47,12 +47,12 @@
     <button class="plain round" aria-label="Close help" popovertarget="help" popovertargetaction="hide"><svg class="icon"><use href="#close"/></svg></button>
     <h2>How Skissa works</h2>
     <p>Drop files or folders, paste an image, or pick a sample. Skissa compresses everything in your browser. Your images never leave your device.</p>
-    <p>Changing a setting squeezes the whole queue again from the originals. Keep the same format and your files won’t get bigger. You can also convert between GIF and APNG without losing pixels when the target format supports them.</p>
+    <p>Changing a setting squeezes the whole queue again from the originals. Keep the same format and your files won’t get bigger. You can also convert between PNG/APNG, GIF, WebP, JPEG, SVG, and Android Vector Drawables (AVD XML) right in your browser.</p>
     <p>Drag the divider or use the arrow keys to compare. Hold Space to see the original. When zoomed in, drag the image to pan.</p>
     <p>Skissa means “squeeze” in Veneto. It’s short for <b>S</b>quish <b>K</b>ilobytes <b>I</b>n <b>S</b>tills, <b>S</b>prites &amp; <b>A</b>nimations.</p>
     <span id="engineStatus">Starting local engine…</span>
   </aside>
-  <input id="fileInput" hidden type="file" accept=".png,.apng,.gif,image/png,image/apng,image/gif" multiple>
+  <input id="fileInput" hidden type="file" accept=".png,.apng,.gif,.jpg,.jpeg,.webp,.svg,.xml,image/png,image/apng,image/gif,image/jpeg,image/webp,image/svg+xml,application/xml,text/xml" multiple>
   <main>
     <section class="stage" aria-label="Image press">
       <div id="dropZone">
@@ -105,7 +105,7 @@
           </g>
         </svg>
         <h2>Drop images here</h2>
-        <p>PNG, 16-bit PNG, APNG &amp; GIF</p>
+        <p>PNG, APNG, GIF, JPEG, WebP, SVG &amp; Android AVD</p>
         <div class="pick">
           <button id="chooseFilesBtn" class="button primary" aria-controls="fileInput">
             <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg>Choose files
@@ -168,13 +168,24 @@
       </fieldset>
       <fieldset>
         <legend>Output</legend>
-        <div class="segments">
+        <div class="segments segments-out">
           <label><input type="radio" name="outFmt" value="0" checked>Same</label>
-          <label><input type="radio" name="outFmt" value="1">PNG/APNG</label>
+          <label><input type="radio" name="outFmt" value="1">PNG</label>
           <label><input type="radio" name="outFmt" value="2">GIF</label>
+          <label><input type="radio" name="outFmt" value="3">WebP</label>
+          <label><input type="radio" name="outFmt" value="4">JPEG</label>
+          <label><input type="radio" name="outFmt" value="5">SVG</label>
+          <label><input type="radio" name="outFmt" value="6">AVD</label>
         </div>
       </fieldset>
-      <label class="profile" title="Preserve ICC, sRGB, gAMA and cHRM chunks in PNG files">Keep color profile<input id="keepColor" type="checkbox" checked role="switch"></label>
+      <fieldset class="meta-group">
+        <legend>Metadata</legend>
+        <div class="segments">
+          <label><input type="radio" name="keepMeta" value="0">Strip all</label>
+          <label><input type="radio" name="keepMeta" value="1" checked>Color</label>
+          <label><input type="radio" name="keepMeta" value="2">Keep all</label>
+        </div>
+      </fieldset>
     </form>
     <section id="queue" hidden aria-label="Squeeze queue">
       <div class="queue-head">
@@ -192,6 +203,7 @@
       <button><img src="./samples/ui-menus-dark.png" draggable="false" alt=""><span>Retina UI<small>PNG · 106 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/anim-patches.apng" draggable="false" alt=""><span>Motion<small>APNG · 30 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/pixel-font.gif" draggable="false" alt=""><span>Pixel font<small>GIF · 180 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
+      <button><img src="./samples/skissa-badge.svg" draggable="false" alt=""><span>Vector icon<small>SVG · 1.5 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
     </section>
   </main>
   <footer><span>Skissa means “squeeze” in Veneto.</span><span>Powered by Blood WebAssembly</span></footer>

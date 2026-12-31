@@ -10,11 +10,12 @@ pub fn is_webp_bytes(data: [u8]) -> bool {
         && data[8u64] == 87u8 && data[9u64] == 69u8 && data[10u64] == 66u8 && data[11u64] == 80u8 // WEBP
 }
 
-/// Losslessly strip non-essential JPEG APP/COM segments (EXIF, XMP, IPTC, Photoshop, comments)
-/// while preserving JFIF (APP0), Adobe color transform (APP14), and optionally ICC_PROFILE (APP2).
-/// Entropy-coded scan data is copied byte-for-byte verbatim!
-pub fn strip_jpeg_metadata(data: [u8], keep_color_chunks: bool) -> Vec<u8> {
-    if !is_jpeg_bytes(data) {
+/// Losslessly strip JPEG metadata according to `keep_meta`:
+/// - `0`: strip all APP1..APP15 (except APP14 Adobe) and COM segments
+/// - `1`: keep JFIF (APP0), Adobe (APP14), and ICC_PROFILE (APP2)
+/// - `2`: keep all metadata untouched (returns input verbatim)
+pub fn strip_jpeg_metadata(data: [u8], keep_meta: u8) -> Vec<u8> {
+    if keep_meta >= 2u8 || !is_jpeg_bytes(data) {
         return data.to_vec()
     }
     let n = data.len()
@@ -64,7 +65,7 @@ pub fn strip_jpeg_metadata(data: [u8], keep_color_chunks: bool) -> Vec<u8> {
             && data[pos + 4u64] == 67u8 // 'C'
             && data[pos + 5u64] == 95u8 // '_'
         let strip = marker == 0xfeu8
-            || (marker >= 0xe1u8 && marker <= 0xefu8 && marker != 0xeeu8 && !(keep_color_chunks && is_icc))
+            || (marker >= 0xe1u8 && marker <= 0xefu8 && marker != 0xeeu8 && !(keep_meta >= 1u8 && is_icc))
 
         if !strip {
             out.push(0xffu8)
@@ -177,7 +178,7 @@ pub fn encode_jpeg_perceptual(src: image.Image, aggressive: bool) -> (Vec<u8>, u
 }
 
 pub fn optimize_jpeg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
-    let stripped = strip_jpeg_metadata(input_bytes, options.keep_color_chunks)
+    let stripped = strip_jpeg_metadata(input_bytes, options.keep_meta)
     let best_bytes = move stripped
     let lossless_bytes = best_bytes.len()
     let mode: str = if best_bytes.len() < input_bytes.len() { "jpeg-strip" } else { "unchanged" }
@@ -417,6 +418,6 @@ test "jpeg strip and webp lossless roundtrip" {
 
     let jp = image.jpeg.encode_420(src, 85u32) catch { _ => { assert false; return } }
     assert is_jpeg_bytes(jp.view_of())
-    let stripped = strip_jpeg_metadata(jp.view_of(), true)
+    let stripped = strip_jpeg_metadata(jp.view_of(), 1u8)
     assert is_jpeg_bytes(stripped.view_of())
 }

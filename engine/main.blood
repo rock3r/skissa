@@ -50,7 +50,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             opts.auto_index = true
             opts.auto_index_cfg = aggressive_auto_index_config()
         } else if a == "--strip" {
-            opts.keep_color_chunks = false
+            opts.keep_meta = 0u8
+        } else if a == "--keep-metadata" {
+            opts.keep_meta = 2u8
         } else if a == "--fast" {
             opts.effort = 0u8
         } else if a == "--balanced" {

@@ -72,46 +72,161 @@ pub fn is_avd_bytes(data: [u8]) -> bool {
     preview.contains("android")
 }
 
+/// Return a standard CSS/SVG named color iff it is strictly shorter than `hex` (6-char `#rrggbb` or 4-char `#rgb`).
+/// Never used in Android Vector Drawables (Android XML does not accept CSS color names).
+priv fn shorter_css_color_name(hex_lo: str) -> Option<str> {
+    if hex_lo == "#f00" || hex_lo == "#ff0000" { return .Some("red") }
+    if hex_lo == "#d2b48c" { return .Some("tan") }
+    if hex_lo == "#000080" { return .Some("navy") }
+    if hex_lo == "#008080" { return .Some("teal") }
+    if hex_lo == "#808080" { return .Some("gray") }
+    if hex_lo == "#ffd700" { return .Some("gold") }
+    if hex_lo == "#cd853f" { return .Some("peru") }
+    if hex_lo == "#ffc0cb" { return .Some("pink") }
+    if hex_lo == "#dda0dd" { return .Some("plum") }
+    if hex_lo == "#fffafa" { return .Some("snow") }
+    if hex_lo == "#f0ffff" { return .Some("azure") }
+    if hex_lo == "#f5f5dc" { return .Some("beige") }
+    if hex_lo == "#a52a2a" { return .Some("brown") }
+    if hex_lo == "#ff7f50" { return .Some("coral") }
+    if hex_lo == "#008000" { return .Some("green") }
+    if hex_lo == "#fffff0" { return .Some("ivory") }
+    if hex_lo == "#f0e68c" { return .Some("khaki") }
+    if hex_lo == "#faf0e6" { return .Some("linen") }
+    if hex_lo == "#808000" { return .Some("olive") }
+    if hex_lo == "#f5deb3" { return .Some("wheat") }
+    if hex_lo == "#ffe4c4" { return .Some("bisque") }
+    if hex_lo == "#4b0082" { return .Some("indigo") }
+    if hex_lo == "#800000" { return .Some("maroon") }
+    if hex_lo == "#ffa500" { return .Some("orange") }
+    if hex_lo == "#da70d6" { return .Some("orchid") }
+    if hex_lo == "#800080" { return .Some("purple") }
+    if hex_lo == "#fa8072" { return .Some("salmon") }
+    if hex_lo == "#a0522d" { return .Some("sienna") }
+    if hex_lo == "#c0c0c0" { return .Some("silver") }
+    if hex_lo == "#ff6347" { return .Some("tomato") }
+    if hex_lo == "#ee82ee" { return .Some("violet") }
+    .None
+}
+
+priv fn hex_digit_char(v: u8) -> u8 {
+    let n = v & 15u8
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Convert `rgb(r, g, b)` into lowercase `#rrggbb` if valid.
+priv fn try_rgb_func_to_hex(lo: str) -> Option<str> {
+    if !lo.starts_with("rgb(") || !lo.ends_with(")") {
+        return .None
+    }
+    let inner_s = lo[4..lo.len() - 1u64].clone()
+    let cleaned = inner_s.replace(",", " ")
+    let parts = cleaned.split(" ")
+    let vals: Vec<u8> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        let r: Option<u64> = try std.num.parse_u64(p)
+        let .Some(v) = r else { return .None }
+        if v > 255u64 { return .None }
+        vals.push(v.to_u8())
+    }
+    if vals.len() != 3u64 {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(35u8)
+    for k in 0..3u64 {
+        b.push_byte(hex_digit_char(vals[k] >> 4u8))
+        b.push_byte(hex_digit_char(vals[k]))
+    }
+    let s = b.to_str() catch { _ => return .None }
+    .Some(s)
+}
+
 priv fn shorten_hex_color(raw: str, is_avd: bool) -> str {
     let s = raw.trim()
-    if !s.starts_with("#") {
+    let lo = std.text.ascii_lower_str(s)
+    if !is_avd && lo.starts_with("rgb(") {
+        if try_rgb_func_to_hex(lo) is .Some(h) {
+            lo = h
+        }
+    }
+    if !lo.starts_with("#") {
+        // Also shorten verbose SVG named colors (e.g. `white` -> `#fff`, `black` -> `#000`)!
+        if !is_avd {
+            if lo == "white" { return "#fff" }
+            if lo == "black" { return "#000" }
+            if lo == "yellow" { return "#ff0" }
+            if lo == "fuchsia" || lo == "magenta" { return "#f0f" }
+        }
         return s
     }
-    let lo = std.text.ascii_lower_str(s)
+
     if is_avd {
-        // Android uses #AARRGGBB or #RRGGBB: #ffRRGGBB -> #RRGGBB when opaque!
-        if lo.len() == 9u64 && lo.starts_with("#ff") {
-            let rgb = lo[3..9]
-            // Also check #rrggbb -> #rgb? Android supports #RGB, #ARGB, #RRGGBB, #AARRGGBB!
-            if rgb.byte(0u64) == rgb.byte(1u64)
-                && rgb.byte(2u64) == rgb.byte(3u64)
-                && rgb.byte(4u64) == rgb.byte(5u64)
-            {
-                let b = std.bytes.Bytes.new()
-                b.push_byte(35u8)
-                b.push_byte(rgb.byte(0u64))
-                b.push_byte(rgb.byte(2u64))
-                b.push_byte(rgb.byte(4u64))
-                return b.to_str() catch { _ => "#$rgb" }
+        // Android supports #RGB, #ARGB, #RRGGBB, #AARRGGBB (no CSS color names!)
+        if lo.len() == 9u64 {
+            let a1 = lo.byte(1u64); let a2 = lo.byte(2u64)
+            let r1 = lo.byte(3u64); let r2 = lo.byte(4u64)
+            let g1 = lo.byte(5u64); let g2 = lo.byte(6u64)
+            let b1 = lo.byte(7u64); let b2 = lo.byte(8u64)
+            if a1 == 102u8 && a2 == 102u8 {
+                // Opaque #ffRRGGBB -> #RGB or #RRGGBB
+                if r1 == r2 && g1 == g2 && b1 == b2 {
+                    let out = std.bytes.Bytes.new()
+                    out.push_byte(35u8); out.push_byte(r1); out.push_byte(g1); out.push_byte(b1)
+                    return out.to_str() catch { _ => lo }
+                }
+                return "#${lo[3..9]}"
             }
-            return "#$rgb"
+            if a1 == a2 && r1 == r2 && g1 == g2 && b1 == b2 {
+                // #aaRRGGBB -> #ARGB (5 chars vs 9!)
+                let out = std.bytes.Bytes.new()
+                out.push_byte(35u8); out.push_byte(a1); out.push_byte(r1); out.push_byte(g1); out.push_byte(b1)
+                return out.to_str() catch { _ => lo }
+            }
+            return lo
+        }
+        if lo.len() == 7u64
+            && lo.byte(1u64) == lo.byte(2u64)
+            && lo.byte(3u64) == lo.byte(4u64)
+            && lo.byte(5u64) == lo.byte(6u64)
+        {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(35u8); out.push_byte(lo.byte(1u64)); out.push_byte(lo.byte(3u64)); out.push_byte(lo.byte(5u64))
+            return out.to_str() catch { _ => lo }
         }
         return lo
     }
-    // Standard SVG hex: #rrggbb -> #rgb when pairs match
-    if lo.len() == 7u64
-        && lo.byte(1u64) == lo.byte(2u64)
-        && lo.byte(3u64) == lo.byte(4u64)
-        && lo.byte(5u64) == lo.byte(6u64)
-    {
-        let b = std.bytes.Bytes.new()
-        b.push_byte(35u8)
-        b.push_byte(lo.byte(1u64))
-        b.push_byte(lo.byte(3u64))
-        b.push_byte(lo.byte(5u64))
-        return b.to_str() catch { _ => lo }
+
+    // Standard SVG hex: #rrggbbaa -> #rrggbb / #rgba, #rrggbb -> #rgb, then shorter CSS color name!
+    let cur = lo
+    if cur.len() == 9u64 {
+        let r1 = cur.byte(1u64); let r2 = cur.byte(2u64)
+        let g1 = cur.byte(3u64); let g2 = cur.byte(4u64)
+        let b1 = cur.byte(5u64); let b2 = cur.byte(6u64)
+        let a1 = cur.byte(7u64); let a2 = cur.byte(8u64)
+        if a1 == 102u8 && a2 == 102u8 {
+            cur = "#${cur[1..7]}"
+        } else if r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2 {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(35u8); out.push_byte(r1); out.push_byte(g1); out.push_byte(b1); out.push_byte(a1)
+            return out.to_str() catch { _ => cur }
+        }
     }
-    lo
+    if cur.len() == 7u64
+        && cur.byte(1u64) == cur.byte(2u64)
+        && cur.byte(3u64) == cur.byte(4u64)
+        && cur.byte(5u64) == cur.byte(6u64)
+    {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(35u8); out.push_byte(cur.byte(1u64)); out.push_byte(cur.byte(3u64)); out.push_byte(cur.byte(5u64))
+        cur = out.to_str() catch { _ => cur }
+    }
+    if shorter_css_color_name(cur) is .Some(name) {
+        return name
+    }
+    cur
 }
 
 priv fn try_parse_f64(s: str) -> Option<f64> {
@@ -262,7 +377,7 @@ priv fn is_preserve_text_tag(tag: str) -> bool {
 }
 
 /// Optimize an SVG or Android Vector Drawable XML stream cleanly using Blood's `xml.Scanner`.
-priv fn optimize_xml_vector(input: [u8], is_avd: bool, decimals: u8) -> Vec<u8> fails { PngOptError } {
+priv fn optimize_xml_vector(input: [u8], is_avd: bool, decimals: u8, keep_all_meta: bool) -> Vec<u8> fails { PngOptError } {
     let sc = xml.Scanner.new()
     sc.push(input)
     sc.finish()
@@ -280,14 +395,18 @@ priv fn optimize_xml_vector(input: [u8], is_avd: bool, decimals: u8) -> Vec<u8> 
             .Token { token } => {
                 let buf = sc.buffer()
                 match token.kind {
-                    .Comment | .Pi | .Declaration => {
-                        // Strip XML declaration, DOCTYPE, and all comments!
+                    .Comment => {
+                        if keep_all_meta {
+                            out.push_str("<!--")
+                            out.push_bytes(token.content(buf))
+                            out.push_str("-->")
+                        }
                     }
+                    .Pi | .Declaration => {}
                     .Text => {
                         if skip_depth > 0u64 { continue }
                         let raw_txt = str_of_slice(token.content(buf))
                         if preserve_depth > 0u64 {
-                            // Inside <style>/<text>/<script>: keep text, minify simple whitespace inside <style>
                             out.push_str(raw_txt)
                         } else {
                             let trimmed = raw_txt.trim()
@@ -309,7 +428,7 @@ priv fn optimize_xml_vector(input: [u8], is_avd: bool, decimals: u8) -> Vec<u8> 
                             if !is_empty { skip_depth += 1u64 }
                             continue
                         }
-                        if !is_avd && is_editor_junk_tag(qname) {
+                        if !keep_all_meta && !is_avd && is_editor_junk_tag(qname) {
                             if !is_empty { skip_depth = 1u64 }
                             continue
                         }
@@ -392,7 +511,7 @@ pub fn optimize_svg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
     } else {
         3u8
     }
-    let out = optimize_xml_vector(input_bytes, false, decimals)?
+    let out = optimize_xml_vector(input_bytes, false, decimals, options.keep_meta >= 2u8)?
     let flen = out.len()
     OptimizeSummary {
         bytes: move out,
@@ -417,7 +536,7 @@ pub fn optimize_avd(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
     } else {
         3u8
     }
-    let out = optimize_xml_vector(input_bytes, true, decimals)?
+    let out = optimize_xml_vector(input_bytes, true, decimals, options.keep_meta >= 2u8)?
     let flen = out.len()
     OptimizeSummary {
         bytes: move out,
@@ -911,6 +1030,11 @@ test "svg and avd optimizer + roundtrip conversion" {
     assert !opt_str.contains("Inkscape")
     assert !opt_str.contains("metadata")
     assert opt_str.contains("fill=\"#fff\"")
+    assert shorten_hex_color("#ff0000", false) == "red"
+    assert shorten_hex_color("#ffd700", false) == "gold"
+    assert shorten_hex_color("#336699cc", false) == "#369c"
+    assert shorten_hex_color("#88336699", true) == "#8369"
+    assert shorten_hex_color("#ffff0000", true) == "#f00"
 
     let avd = convert_svg_to_avd(opt.bytes.view_of(), opts) catch {
         _ => { assert false; return }

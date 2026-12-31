@@ -88,6 +88,7 @@ pub fn skissa_optimize_png(
 
 /// Universal optimizer & cross-converter ABI for native staticlib (Ruwel) and WASM (Web):
 /// - `out_fmt`: 0=same, 1=PNG/APNG, 2=GIF, 3=WebP, 4=JPEG, 5=SVG, 6=AVD XML
+/// - `keep_meta`: 0=strip all, 1=keep color profile, 2=keep all metadata
 /// Returns bytes written (>= 0), -1 on decode error, -2 if `out` buffer is too small.
 @export("skissa_optimize")
 pub fn skissa_optimize(
@@ -95,12 +96,12 @@ pub fn skissa_optimize(
     out_fmt: u8,
     auto_index: u8,
     effort: u8,
-    keep_color: u8,
+    keep_meta: u8,
     mut out: [u8],
 ) -> i64 {
     let opts = OptimizeOptions {
         auto_index: auto_index != 0u8,
-        keep_color_chunks: keep_color != 0u8,
+        keep_meta,
         effort,
         auto_index_cfg: if auto_index == 2u8 {
             aggressive_auto_index_config()

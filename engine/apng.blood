@@ -972,7 +972,7 @@ priv fn assemble_apng(
     planned: [PlannedFrame],
     frame_zlibs: [Vec<u8>],
     color_chunks: [RawChunk],
-    keep_color_chunks: bool,
+    keep_meta: u8,
 ) -> Vec<u8> {
     let total_z: u64 = 0u64
     for i in 0..frame_zlibs.len() {
@@ -991,9 +991,13 @@ priv fn assemble_apng(
     ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
     write_chunk(mut out, b"IHDR", ihdr.view_of())
 
-    if keep_color_chunks {
+    if keep_meta >= 1u8 {
         for i in 0..color_chunks.len() {
-            write_chunk(mut out, color_chunks[i].tag, color_chunks[i].data.view_of())
+            let tag = color_chunks[i].tag
+            let is_col = tag_eq_apng(tag, b"iCCP") || tag_eq_apng(tag, b"sRGB") || tag_eq_apng(tag, b"gAMA") || tag_eq_apng(tag, b"cHRM")
+            if is_col || (keep_meta >= 2u8 && !tag_eq_apng(tag, b"bKGD")) {
+                write_chunk(mut out, tag, color_chunks[i].data.view_of())
+            }
         }
     }
 
@@ -1082,7 +1086,7 @@ priv fn encode_apng_pipeline(
         planned.view_of(),
         zlibs.view_of(),
         color_chunks,
-        options.keep_color_chunks,
+        options.keep_meta,
     )
     (bytes, fmt, nf)
 }
@@ -1250,7 +1254,7 @@ pub fn optimize_apng(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSum
         options,
     )
     let apng_mode: str = "apng-lossless"
-    let stripped_orig = strip_ancillary_preserve_idat(input_bytes, options.keep_color_chunks)
+    let stripped_orig = strip_ancillary_preserve_idat(input_bytes, options.keep_meta)
     if stripped_orig.len() < best_bytes.len() {
         best_bytes = move stripped_orig
         apng_mode = if best_bytes.len() < input_bytes.len() { "apng-strip-only" } else { "unchanged" }

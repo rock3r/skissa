@@ -30,20 +30,49 @@ function size(bytes) {
 
 function format(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.byteLength < 10) return null;
-  if (view.getUint32(0) === 0x47494638) return 'GIF';
-  if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a) return null;
-  // PNG: look for acTL before the first IDAT, including .png-named animations.
-  for (let pos = 8; pos + 12 <= bytes.length; pos += view.getUint32(pos) + 12) {
-    const chunk = view.getUint32(pos + 4);
-    if (chunk === 0x6163544c) return 'APNG';
-    if (chunk === 0x49444154) break;
+  if (view.byteLength >= 10 && view.getUint32(0) === 0x47494638) return 'GIF';
+  if (view.byteLength >= 24 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a) {
+    for (let pos = 8; pos + 12 <= bytes.length; pos += view.getUint32(pos) + 12) {
+      const chunk = view.getUint32(pos + 4);
+      if (chunk === 0x6163544c) return 'APNG';
+      if (chunk === 0x49444154) break;
+    }
+    return 'PNG';
   }
-  return 'PNG';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'JPEG';
+  if (bytes.length >= 12 && view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250) return 'WebP';
+  if (bytes.length >= 12) {
+    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 1024)).toLowerCase();
+    if (head.includes('<svg')) return 'SVG';
+    if (head.includes('<vector') && head.includes('android')) return 'AVD';
+  }
+  return null;
+}
+
+function mimeFor(fmt) {
+  switch (fmt) {
+    case 'GIF': return 'image/gif';
+    case 'JPEG': return 'image/jpeg';
+    case 'WebP': return 'image/webp';
+    case 'SVG': return 'image/svg+xml';
+    case 'AVD': return 'application/xml';
+    default: return 'image/png';
+  }
+}
+
+function extFor(fmt) {
+  switch (fmt) {
+    case 'GIF': return '.gif';
+    case 'JPEG': return '.jpg';
+    case 'WebP': return '.webp';
+    case 'SVG': return '.svg';
+    case 'AVD': return '.xml';
+    default: return '.png';
+  }
 }
 
 function imageUrl(bytes, fmt) {
-  return URL.createObjectURL(new Blob([bytes], { type: fmt === 'GIF' ? 'image/gif' : 'image/png' }));
+  return URL.createObjectURL(new Blob([bytes], { type: mimeFor(fmt) }));
 }
 
 function options() {
@@ -51,7 +80,7 @@ function options() {
     autoIndex: Number(settings.elements.autoIndex.value),
     effort: Number(settings.elements.effort.value),
     outFmt: Number(settings.elements.outFmt.value),
-    keepColor: Number($('keepColor').checked),
+    keepMeta: Number(settings.elements.keepMeta.value),
   };
 }
 
@@ -78,7 +107,7 @@ function startWorker() {
     if (data.type === 'init-error') return failed();
     if (data.type === 'ready') {
       slot.ready = true;
-      $('engineStatus').textContent = `Blood WASM · 267 KB gzipped · ${workers.filter(s => s.ready).length} local workers`;
+      $('engineStatus').textContent = `Blood WASM · 485 KB gzipped · ${workers.filter(s => s.ready).length} local workers`;
     } else if (slot.job?.id === data.jobId) {
       const { item } = slot.job;
       slot.job = null;
@@ -108,7 +137,8 @@ function startWorker() {
 function enqueue(item) {
   item.jobId = ++nextJob;
   if (item.url) URL.revokeObjectURL(item.url);
-  item.url = item.output = item.error = null;
+  if (item.previewOutUrl) URL.revokeObjectURL(item.previewOutUrl);
+  item.url = item.previewOutUrl = item.output = item.error = null;
   if (!workers.some(s => !s.failed)) return fail(item, 'Engine unavailable. Reload to retry.');
   item.status = 'Queued';
   pending.push(item);
@@ -163,7 +193,23 @@ function finish(item, data) {
   if (!item.target) return fail(item, 'Invalid output. Try another format.');
   item.output = item.target === item.fmt && result.length > item.bytes.length ? item.bytes : result;
   item.url = imageUrl(item.output, item.target);
-  item.outputName = item.name.replace(/\.(png|apng|gif)$/i, '') + (item.target === 'GIF' ? '.gif' : '.png');
+  if (data.origPreviewSvg && !item.origPreviewBytes) {
+    item.origPreviewBytes = new Uint8Array(data.origPreviewSvg);
+    const thumbUrl = imageUrl(item.origPreviewBytes, 'SVG');
+    URL.revokeObjectURL(item.original);
+    item.original = thumbUrl;
+    const thumb = item.row.querySelector('.thumb');
+    thumb.replaceChildren();
+    const img = new Image();
+    img.alt = '';
+    img.draggable = false;
+    img.src = thumbUrl;
+    thumb.append(img);
+  }
+  if (data.outPreviewSvg) {
+    item.previewOutUrl = imageUrl(new Uint8Array(data.outPreviewSvg), 'SVG');
+  }
+  item.outputName = item.name.replace(/\.(png|apng|gif|jpe?g|webp|svg|xml)$/i, '') + extFor(item.target);
   item.ms = data.elapsedMs;
   item.status = 'Done';
   updateRow(item);
@@ -182,7 +228,10 @@ async function intake(readFiles) {
     const files = await readFiles();
     for (const file of files) {
       if (token !== session) return;
-      if (!/\.(png|apng|gif)$/i.test(file.name) && !/^image\/(png|apng|gif)$/.test(file.type)) {
+      if (
+        !/\.(png|apng|gif|jpe?g|webp|svg|xml)$/i.test(file.name) &&
+        !/^(image\/(png|apng|gif|jpeg|webp|svg\+xml)|(application|text)\/xml)$/.test(file.type)
+      ) {
         skipped++;
         continue;
       }
@@ -205,7 +254,7 @@ async function intake(readFiles) {
       pump();
     }
     if (token === session && (skipped || !files.length)) {
-      notify(`${skipped ? `Skipped ${skipped} unreadable or unsupported file${skipped === 1 ? '' : 's'}. ` : ''}Choose PNG, APNG or GIF images.`);
+      notify(`${skipped ? `Skipped ${skipped} unreadable or unsupported file${skipped === 1 ? '' : 's'}. ` : ''}Choose PNG, APNG, GIF, JPEG, WebP, SVG, or AVD XML files.`);
     }
   } catch {
     notify('Could not read the files. Try choosing them directly.');
@@ -368,6 +417,7 @@ function discard(item) {
   item.row.remove();
   URL.revokeObjectURL(item.original);
   if (item.url) URL.revokeObjectURL(item.url);
+  if (item.previewOutUrl) URL.revokeObjectURL(item.previewOutUrl);
 }
 function remove(item) {
   const index = pending.indexOf(item);
@@ -530,9 +580,10 @@ function inspect() {
   if (!it.output) return startPress();
   delta($('delta'), it);
   $('after').textContent = `Squeezed · ${size(it.output.length)}`;
-  // Fresh object URLs start both animations together rather than sharing a running thumbnail.
-  previewUrl = imageUrl(it.bytes, it.fmt);
-  for (const [layer, src] of [['original', previewUrl], ['result', it.url]]) {
+  // Fresh object URLs start both animations together; use SVG preview bytes for Android AVDs.
+  previewUrl = it.origPreviewBytes ? imageUrl(it.origPreviewBytes, 'SVG') : imageUrl(it.bytes, it.fmt);
+  const resultSrc = it.previewOutUrl || it.url;
+  for (const [layer, src] of [['original', previewUrl], ['result', resultSrc]]) {
     const img = new Image();
     img.alt = layer === 'original' ? it.name : it.outputName;
     img.draggable = false;

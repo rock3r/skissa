@@ -46,7 +46,28 @@ priv fn is_color_chunk(tag: [u8; 4]) -> bool {
         || tag_eq(tag, b"cHRM")
 }
 
-priv fn is_essential_chunk(tag: [u8; 4], keep_color_chunks: bool) -> bool {
+priv fn is_preservable_ancillary_chunk(tag: [u8; 4], keep_meta: u8) -> bool {
+    if keep_meta == 0u8 {
+        return false
+    }
+    if is_color_chunk(tag) {
+        return true
+    }
+    if keep_meta >= 2u8 {
+        return tag_eq(tag, b"tEXt")
+            || tag_eq(tag, b"iTXt")
+            || tag_eq(tag, b"zTXt")
+            || tag_eq(tag, b"eXIf")
+            || tag_eq(tag, b"pHYs")
+            || tag_eq(tag, b"tIME")
+            || tag_eq(tag, b"bKGD")
+            || tag_eq(tag, b"sBIT")
+            || tag_eq(tag, b"oFFs")
+    }
+    false
+}
+
+priv fn is_essential_chunk(tag: [u8; 4], keep_meta: u8) -> bool {
     tag_eq(tag, b"IHDR")
         || tag_eq(tag, b"PLTE")
         || tag_eq(tag, b"tRNS")
@@ -55,12 +76,12 @@ priv fn is_essential_chunk(tag: [u8; 4], keep_color_chunks: bool) -> bool {
         || tag_eq(tag, b"fdAT")
         || tag_eq(tag, b"IDAT")
         || tag_eq(tag, b"IEND")
-        || (keep_color_chunks && is_color_chunk(tag))
+        || is_preservable_ancillary_chunk(tag, keep_meta)
 }
 
-/// Strip ancillary chunks while keeping original compressed IDAT/fdAT streams verbatim,
-/// merging multiple consecutive IDAT chunks into one to save 12 bytes per split.
-pub fn strip_ancillary_preserve_idat(data: [u8], keep_color_chunks: bool) -> Vec<u8> {
+/// Strip ancillary chunks according to `keep_meta` (0=strip all, 1=keep color profile, 2=keep all metadata)
+/// while keeping original compressed IDAT/fdAT streams verbatim and merging split IDAT chunks.
+pub fn strip_ancillary_preserve_idat(data: [u8], keep_meta: u8) -> Vec<u8> {
     if data.len() < 33u64 {
         return data.to_vec()
     }
@@ -87,7 +108,7 @@ pub fn strip_ancillary_preserve_idat(data: [u8], keep_color_chunks: bool) -> Vec
                 write_chunk(mut out, b"IDAT", idat_acc.view_of())
                 idat_acc.clear()
             }
-            if is_essential_chunk(tag, keep_color_chunks) {
+            if is_essential_chunk(tag, keep_meta) {
                 write_chunk(mut out, tag, body)
             }
         }
@@ -153,7 +174,8 @@ pub fn extract_color_chunks(data: [u8]) -> Vec<RawChunk> {
             break
         }
         let tag: [u8; 4] = [data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64]]
-        if is_color_chunk(tag) {
+        // Store all preservable metadata chunks so assemble_png can filter by keep_meta (0/1/2)
+        if is_preservable_ancillary_chunk(tag, 2u8) {
             let body = data[pos + 8u64..pos + 8u64 + len].to_vec()
             chunks.push(RawChunk { tag, data: move body })
         }
@@ -287,7 +309,7 @@ pub fn assemble_png(
     trns: [u8],
     idat_zlib: [u8],
     color_chunks: [RawChunk],
-    keep_color_chunks: bool,
+    keep_meta: u8,
 ) -> Vec<u8> {
     let est = idat_zlib.len() + palette_rgb.len() + trns.len() + 128u64
     let out: Vec<u8> = Vec.with_capacity(est)
@@ -310,9 +332,13 @@ pub fn assemble_png(
     ihdr.push(0u8)
     write_chunk(mut out, b"IHDR", ihdr.view_of())
 
-    if keep_color_chunks {
+    // Color chunks before PLTE/IDAT
+    if keep_meta >= 1u8 {
         for i in 0..color_chunks.len() {
-            write_chunk(mut out, color_chunks[i].tag, color_chunks[i].data.view_of())
+            let tag = color_chunks[i].tag
+            if is_color_chunk(tag) || (keep_meta >= 2u8 && (tag_eq(tag, b"pHYs") || tag_eq(tag, b"sBIT"))) {
+                write_chunk(mut out, tag, color_chunks[i].data.view_of())
+            }
         }
     }
 
@@ -324,6 +350,17 @@ pub fn assemble_png(
     }
 
     write_chunk(mut out, b"IDAT", idat_zlib)
+
+    // Trailing metadata chunks (tEXt, iTXt, zTXt, eXIf, tIME) when keep_meta == 2
+    if keep_meta >= 2u8 {
+        for i in 0..color_chunks.len() {
+            let tag = color_chunks[i].tag
+            if !is_color_chunk(tag) && !tag_eq(tag, b"pHYs") && !tag_eq(tag, b"sBIT") && !tag_eq(tag, b"bKGD") {
+                write_chunk(mut out, tag, color_chunks[i].data.view_of())
+            }
+        }
+    }
+
     write_chunk(mut out, b"IEND", [])
     out
 }
