@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <style>
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+    .star {
+      transform-origin: 64px 64px;
+      animation: spin 1.6s linear infinite;
+    }
+  </style>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#623aed" stroke="#211637" stroke-width="5"/>
+  <g class="star">
+    <path d="M64 16 L72 48 L104 56 L72 64 L64 96 L56 64 L24 56 L56 48 Z" fill="#ccff59" stroke="#211637" stroke-width="4" stroke-linejoin="round"/>
+  </g>
+  <circle cx="64" cy="64" r="20" fill="#ffd700" stroke="#211637" stroke-width="4">
+    <animate attributeName="r" values="17;23;17" dur="0.8s" repeatCount="indefinite"/>
+  </circle>
+  <circle cx="57" cy="61" r="3.5" fill="#211637"/>
+  <circle cx="71" cy="61" r="3.5" fill="#211637"/>
+  <path d="M56 71 Q64 78 72 71" fill="none" stroke="#211637" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
