@@ -17,16 +17,32 @@ function crc32(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function sanitizeEntryName(raw) {
+  const base = String(raw || 'file')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/^[a-zA-Z]:/, '')
+    .replace(/[\\/]+/g, '_');
+  const cleaned = base.replace(/^\.+/, '').slice(0, 200);
+  return cleaned || 'file';
+}
+
 export function buildZip(entries) {
   const enc = new TextEncoder();
   const locals = [];
   const centrals = [];
   let offset = 0;
 
+  if (entries.length > 0xffff) throw new Error('Too many files for ZIP');
+
   for (const { name, bytes } of entries) {
-    const nameBytes = enc.encode(name);
+    const safeName = sanitizeEntryName(name);
+    const nameBytes = enc.encode(safeName);
+    if (nameBytes.length > 0xffff) throw new Error('Filename too long for ZIP');
     const crc = crc32(bytes);
     const len = bytes.length;
+    if (len > 0xffffffff || offset + 30 + nameBytes.length + len > 0xffffffff) {
+      throw new Error('Archive exceeds 4 GiB ZIP limit');
+    }
 
     const lh = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(lh.buffer);

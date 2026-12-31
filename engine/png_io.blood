@@ -72,6 +72,7 @@ pub fn strip_ancillary_preserve_idat(data: [u8], keep_meta: u8) -> Vec<u8> {
     for i in 0..8u64 {
         out.push(data[i])
     }
+    let exif_modified = false
     let idat_acc: Vec<u8> = []
     let pos: u64 = 8u64
     while pos + 12u64 <= data.len() {
@@ -92,6 +93,9 @@ pub fn strip_ancillary_preserve_idat(data: [u8], keep_meta: u8) -> Vec<u8> {
                 idat_acc.clear()
             }
             if tag_eq(tag, b"eXIf") {
+                if !(keep_camera && keep_gps) {
+                    exif_modified = true
+                }
                 if filter_exif_tiff(body, keep_camera, keep_gps) is .Some(filtered_exif) {
                     write_chunk(mut out, b"eXIf", filtered_exif.view_of())
                 }
@@ -113,7 +117,7 @@ pub fn strip_ancillary_preserve_idat(data: [u8], keep_meta: u8) -> Vec<u8> {
         }
         pos = next
     }
-    if out.len() < data.len() { out } else { data.to_vec() }
+    if exif_modified || out.len() < data.len() { out } else { data.to_vec() }
 }
 
 priv fn read_u32_be(data: [u8], at: u64) -> u32 {
@@ -132,7 +136,7 @@ pub fn probe_png_header(data: [u8]) -> PngHeaderInfo fails { PngOptError } {
     }
     let w = read_u32_be(data, 16u64)
     let h = read_u32_be(data, 20u64)
-    if w == 0u32 || h == 0u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 || w.to_u64() * h.to_u64() > 33554432u64 {
         fail PngOptError.InvalidDimensions
     }
     let bit_depth = data[24u64]

@@ -38,33 +38,19 @@ priv fn length_symbol(len: u64) -> u64 {
     if len == 258u64 {
         return 285u64
     }
-    let l = len.to_u16()
-    let lo: u64 = 0u64
-    let hi: u64 = 27u64
-    while lo < hi {
-        let mid = (lo + hi + 1u64) >> 1u64
-        if LEN_BASE[mid] <= l {
-            lo = mid
-        } else {
-            hi = mid - 1u64
-        }
-    }
-    257u64 + lo
+    // RFC 1951 doubles the interval width every four symbols after 10.
+    let x = len - 3u64
+    if x < 8u64 { return 257u64 + x }
+    let shift = 61u64 - std.u64.leading_zeros(x)
+    257u64 + (shift << 2u64) + (x >> shift)
 }
 
 priv fn dist_symbol(dist: u64) -> u64 {
-    let d = dist.to_u16()
-    let lo: u64 = 0u64
-    let hi: u64 = 29u64
-    while lo < hi {
-        let mid = (lo + hi + 1u64) >> 1u64
-        if DIST_BASE[mid] <= d {
-            lo = mid
-        } else {
-            hi = mid - 1u64
-        }
-    }
-    lo
+    // Same construction with two symbols per octave for distances.
+    let x = dist - 1u64
+    if x < 4u64 { return x }
+    let shift = 62u64 - std.u64.leading_zeros(x)
+    (shift << 1u64) + (x >> shift)
 }
 
 priv struct LsbBitWriter {
@@ -384,6 +370,12 @@ priv struct LzToken {
 priv fn count_token_freqs(tokens: [LzToken]) -> (Vec<u64>, Vec<u64>) {
     let ll_freq: Vec<u64> = Vec.filled(286u64, 0u64)
     let d_freq: Vec<u64> = Vec.filled(30u64, 0u64)
+    accumulate_token_freqs(tokens, mut ll_freq, mut d_freq)
+    ll_freq[256u64] = 1u64
+    (ll_freq, d_freq)
+}
+
+priv fn accumulate_token_freqs(tokens: [LzToken], mut ll_freq: Vec<u64>, mut d_freq: Vec<u64>) {
     for i in 0..tokens.len() {
         let t = tokens[i]
         if t.dist == 0u16 {
@@ -396,8 +388,6 @@ priv fn count_token_freqs(tokens: [LzToken]) -> (Vec<u64>, Vec<u64>) {
             d_freq[ds] = d_freq[ds] + 1u64
         }
     }
-    ll_freq[256u64] = 1u64
-    (ll_freq, d_freq)
 }
 
 priv fn fixed_ll_bits(sym: u64) -> u64 {
@@ -412,18 +402,15 @@ priv fn fixed_ll_bits(sym: u64) -> u64 {
     }
 }
 
-priv fn measure_fixed_bits(tokens: [LzToken]) -> u64 {
-    let bits: u64 = 3u64 + 7u64
-    for i in 0..tokens.len() {
-        let t = tokens[i]
-        if t.dist == 0u16 {
-            bits += fixed_ll_bits(t.val.to_u64())
-        } else {
-            let ls = length_symbol(t.val.to_u64())
-            let ds = dist_symbol(t.dist.to_u64())
-            bits += fixed_ll_bits(ls) + LEN_EXTRA[ls - 257u64].to_u64() + 5u64 + DIST_EXTRA[ds].to_u64()
-        }
+// The histograms already include the EOB. Fixed codes and extra bits
+// depend only on the symbols, not on token order or extra-bit values.
+priv fn measure_fixed_bits(ll: [u64], d: [u64]) -> u64 {
+    let bits = 3u64
+    for i in 0..257u64 { bits += ll[i] * fixed_ll_bits(i) }
+    for i in 257..286u64 {
+        bits += ll[i] * (fixed_ll_bits(i) + LEN_EXTRA[i - 257u64].to_u64())
     }
+    for i in 0..30u64 { bits += d[i] * (5u64 + DIST_EXTRA[i].to_u64()) }
     bits
 }
 
@@ -458,7 +445,7 @@ priv fn emit_block(
 ) {
     let (ll_freq, d_freq) = count_token_freqs(tokens)
     let (ll_lens, d_lens, dyn_bits) = best_huffman_pair(ll_freq.view_of(), d_freq.view_of())
-    let fix_bits = measure_fixed_bits(tokens)
+    let fix_bits = measure_fixed_bits(ll_freq.view_of(), d_freq.view_of())
     let raw_len = bend - bstart
     let stored_bits: u64 = if raw_len <= 65535u64 {
         3u64 + 7u64 + 32u64 + raw_len * 8u64
@@ -672,8 +659,15 @@ priv fn best_huffman_pair(ll_freq: [u64], d_freq: [u64]) -> (Vec<u8>, Vec<u8>, u
     }
 }
 
-priv fn match_length_at(data: [u8], pos: u64, cand: u64, max_l: u64) -> u64 {
-    let ml: u64 = 0u64
+priv fn match_length_at(data: [u8], pos: u64, cand: u64, prefix: u64, max_l: u64) -> u64 {
+    // All probes have verified the prefix. Unaligned little-endian XOR
+    // puts the first differing byte at the low end, even for overlaps.
+    let ml = prefix
+    while ml + 8u64 <= max_l {
+        let diff = std.bytes.load_u64_le(data, cand + ml) ^ std.bytes.load_u64_le(data, pos + ml)
+        if diff != 0u64 { return ml + (std.u64.trailing_zeros(diff) >> 3u64) }
+        ml += 8u64
+    }
     while ml < max_l && data[cand + ml] == data[pos + ml] {
         ml += 1u64
     }
@@ -839,7 +833,7 @@ priv fn build_match_graph(
                     let s3 = if sp3 > max_l { max_l } else { sp3 }
                     s3
                 } else {
-                    match_length_at(data, pos, pos - d, max_l)
+                    match_length_at(data, pos, pos - d, 3u64, max_l)
                 }
                 if ml >= 3u64 {
                     add_pareto(mut c_len, mut c_dist, mut count, ml, d)
@@ -859,7 +853,7 @@ priv fn build_match_graph(
             while mult <= 6u64 && row_stride * mult <= 32768u64 {
                 let d = row_stride * mult
                 if pos >= d && data[pos - d] == b0 && data[pos - d + 1u64] == b1 && data[pos - d + 2u64] == b2 {
-                    let ml = match_length_at(data, pos, pos - d, max_l)
+                    let ml = match_length_at(data, pos, pos - d, 3u64, max_l)
                     if ml >= 3u64 {
                         add_pareto(mut c_len, mut c_dist, mut count, ml, d)
                         if ml > best_len {
@@ -875,7 +869,7 @@ priv fn build_match_graph(
                 if di >= 5i64 && di <= 32768i64 {
                     let d = di.to_u64()
                     if pos >= d && data[pos - d] == b0 && data[pos - d + 1u64] == b1 && data[pos - d + 2u64] == b2 {
-                        let ml = match_length_at(data, pos, pos - d, max_l)
+                        let ml = match_length_at(data, pos, pos - d, 3u64, max_l)
                         if ml >= 3u64 {
                             add_pareto(mut c_len, mut c_dist, mut count, ml, d)
                             if ml > best_len {
@@ -901,9 +895,7 @@ priv fn build_match_graph(
                 }
                 if data[cand] == b0 && same[cand - run_start].to_u64() == sp {
                     let ml = if sp > max_l { max_l } else { sp }
-                    while ml < max_l && data[cand + ml] == data[pos + ml] {
-                        ml += 1u64
-                    }
+                    ml = match_length_at(data, pos, cand, ml, max_l)
                     if ml >= 3u64 {
                         add_pareto(mut c_len, mut c_dist, mut count, ml, dist)
                         if ml > best_len {
@@ -930,9 +922,7 @@ priv fn build_match_graph(
                 }
                 if data[cand] == b0 && data[cand + 1u64] == b1 && data[cand + 2u64] == b2 && same3[cand - run_start].to_u64() == sp3 {
                     let ml = if sp3 > max_l { max_l } else { sp3 }
-                    while ml < max_l && data[cand + ml] == data[pos + ml] {
-                        ml += 1u64
-                    }
+                    ml = match_length_at(data, pos, cand, ml, max_l)
                     if ml >= 3u64 {
                         add_pareto(mut c_len, mut c_dist, mut count, ml, dist)
                         if ml > best_len {
@@ -976,9 +966,7 @@ priv fn build_match_graph(
                     } else {
                         3u64
                     }
-                    while ml < max_l && data[cand + ml] == data[pos + ml] {
-                        ml += 1u64
-                    }
+                    ml = match_length_at(data, pos, cand, ml, max_l)
                     add_pareto(mut c_len, mut c_dist, mut count, ml, dist)
                     if ml > best_len {
                         best_len = ml
@@ -1108,10 +1096,9 @@ priv fn dp_parse_block(
     out
 }
 
-priv fn exact_block_bits(raw_len: u64, tokens: [LzToken]) -> u64 {
-    let (ll_freq, d_freq) = count_token_freqs(tokens)
-    let (_, _, dyn_bits) = best_huffman_pair(ll_freq.view_of(), d_freq.view_of())
-    let fix_bits = measure_fixed_bits(tokens)
+priv fn exact_block_bits(raw_len: u64, ll: [u64], d: [u64]) -> u64 {
+    let (_, _, dyn_bits) = best_huffman_pair(ll, d)
+    let fix_bits = measure_fixed_bits(ll, d)
     let stored_bits: u64 = if raw_len <= 65535u64 {
         3u64 + 7u64 + 32u64 + raw_len * 8u64
     } else {
@@ -1147,7 +1134,7 @@ priv fn optimize_block_tokens(
         let tokens = dp_parse_block(data, bstart, n, graph, ll_cost.view_of(), d_cost.view_of())
         let (ll_freq, d_freq) = count_token_freqs(tokens.view_of())
         let (ll_lens, d_lens, dyn_bits) = best_huffman_pair(ll_freq.view_of(), d_freq.view_of())
-        let fix_bits = measure_fixed_bits(tokens.view_of())
+        let fix_bits = measure_fixed_bits(ll_freq.view_of(), d_freq.view_of())
         let bits = if dyn_bits < fix_bits { dyn_bits } else { fix_bits }
 
         if bits < best_bits {
@@ -1223,6 +1210,10 @@ priv fn split_tokens_into_blocks(
         return [(0u64, nt)]
     }
 
+    // A segment's zoom search depends only on its endpoints. Cache even
+    // unprofitable searches; splitting one segment invalidates only that slot.
+    let gains: Vec<u64> = [std.u64.MAX]
+    let mids: Vec<u64> = [0u64]
     let splits_done: u64 = 1u64
     while splits_done < max_blocks {
         let best_seg: i64 = -1i64
@@ -1236,7 +1227,18 @@ priv fn split_tokens_into_blocks(
             if len < 160u64 {
                 continue
             }
-            let whole_bits = exact_block_bits(tok_pos[hi] - tok_pos[lo], tokens[lo..hi])
+            if gains[s] != std.u64.MAX {
+                if gains[s] > best_gain {
+                    best_gain = gains[s]
+                    best_seg = s.to_i64()
+                    best_mid = mids[s]
+                }
+                continue
+            }
+            let (whole_ll, whole_d) = count_token_freqs(tokens[lo..hi])
+            let whole_bits = exact_block_bits(tok_pos[hi] - tok_pos[lo], whole_ll.view_of(), whole_d.view_of())
+            let right_ll: Vec<u64> = Vec.filled(286u64, 0u64)
+            let right_d: Vec<u64> = Vec.filled(30u64, 0u64)
             let s_lo = lo + 48u64
             let s_hi = hi - 48u64
             let cur_best_mid = s_lo
@@ -1249,13 +1251,22 @@ priv fn split_tokens_into_blocks(
                 let span = s_hi - s_lo
                 let stage_best_m = cur_best_mid
                 let stage_best_c = cur_best_cost
+                // Probes advance monotonically within this stage. Accumulate
+                // the left prefix once and subtract it for the right suffix.
+                let (left_ll, left_d) = count_token_freqs(tokens[lo..s_lo])
+                let cursor = s_lo
                 for k in 0..probes + 1u64 {
                     let mid = s_lo + (span * k) / probes
                     if mid <= lo + 32u64 || mid + 32u64 >= hi {
                         continue
                     }
-                    let lb = exact_block_bits(tok_pos[mid] - tok_pos[lo], tokens[lo..mid])
-                    let rb = exact_block_bits(tok_pos[hi] - tok_pos[mid], tokens[mid..hi])
+                    accumulate_token_freqs(tokens[cursor..mid], mut left_ll, mut left_d)
+                    cursor = mid
+                    for j in 0..286u64 { right_ll[j] = whole_ll[j] - left_ll[j] }
+                    right_ll[256u64] = 1u64
+                    for j in 0..30u64 { right_d[j] = whole_d[j] - left_d[j] }
+                    let lb = exact_block_bits(tok_pos[mid] - tok_pos[lo], left_ll.view_of(), left_d.view_of())
+                    let rb = exact_block_bits(tok_pos[hi] - tok_pos[mid], right_ll.view_of(), right_d.view_of())
                     if lb + rb < stage_best_c {
                         stage_best_c = lb + rb
                         stage_best_m = mid
@@ -1269,8 +1280,10 @@ priv fn split_tokens_into_blocks(
                 s_lo = next_lo
                 s_hi = next_hi
             }
-            if cur_best_cost + best_gain < whole_bits {
-                best_gain = whole_bits - cur_best_cost
+            gains[s] = whole_bits - cur_best_cost
+            mids[s] = cur_best_mid
+            if gains[s] > best_gain {
+                best_gain = gains[s]
                 best_seg = s.to_i64()
                 best_mid = cur_best_mid
             }
@@ -1281,9 +1294,12 @@ priv fn split_tokens_into_blocks(
         }
         let s = best_seg.to_u64()
         let old_hi = seg_hi[s]
+        gains[s] = std.u64.MAX
         seg_hi[s] = best_mid
         seg_lo.push(best_mid)
         seg_hi.push(old_hi)
+        gains.push(std.u64.MAX)
+        mids.push(0u64)
         splits_done += 1u64
     }
 
@@ -1402,4 +1418,29 @@ test "optimal deflate roundtrip property" (seed: u64, mut random: std.Tape) {
             assert inflated[i] == input[i]
         }
     }
+}
+
+test "deflate arithmetic symbol indices match every RFC interval" {
+    for i in 0..29u64 {
+        let end = if i == 28u64 { 259u64 } else { LEN_BASE[i + 1u64].to_u64() }
+        for n in LEN_BASE[i].to_u64()..end {
+            assert length_symbol(n) == i + 257u64
+        }
+    }
+    for i in 0..30u64 {
+        let end = if i == 29u64 { 32769u64 } else { DIST_BASE[i + 1u64].to_u64() }
+        for n in DIST_BASE[i].to_u64()..end {
+            assert dist_symbol(n) == i
+        }
+    }
+}
+
+test "unaligned overlapping deflate matches stop at the first differing byte" {
+    let data: Vec<u8> = Vec.filled(259u64, 0u8)
+    for n in 3..258u64 {
+        data[n + 1u64] = 128u8
+        assert match_length_at(data.view_of(), 1u64, 0u64, 3u64, 258u64) == n
+        data[n + 1u64] = 0u8
+    }
+    assert match_length_at(data.view_of(), 1u64, 0u64, 3u64, 258u64) == 258u64
 }

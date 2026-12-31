@@ -90,6 +90,11 @@ function options() {
   };
 }
 
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_BATCH_FILES = 500;
+const MAX_DROP_DEPTH = 32;
+const WORKER_TIMEOUT_MS = 60_000;
+
 // A slot owns at most one transfer. Only the newest job can publish a result.
 function pump() {
   for (const slot of workers) {
@@ -97,7 +102,17 @@ function pump() {
     if (!pending.length) break;
     const item = pending.shift();
     const buffer = item.bytes.slice().buffer;
-    slot.job = { item, id: item.jobId };
+    const timer = setTimeout(() => {
+      if (slot.job?.id !== item.jobId) return;
+      slot.worker.onmessage = slot.worker.onerror = null;
+      slot.worker.terminate();
+      workers.splice(workers.indexOf(slot), 1);
+      if (items.has(item) && item.jobId === slot.job.id) {
+        fail(item, 'Timed out after 60 s. Try Fast effort or a smaller file.');
+      }
+      startWorker();
+    }, WORKER_TIMEOUT_MS);
+    slot.job = { item, id: item.jobId, timer };
     item.status = 'Squeezing…';
     updateRow(item);
     if (item === selected) $('workingText').textContent = item.status;
@@ -115,13 +130,15 @@ function startWorker() {
       slot.ready = true;
       $('engineStatus').textContent = `Blood WASM · 492 KB gzipped (+ lazy rune-svg) · ${workers.filter(s => s.ready).length} local workers`;
     } else if (slot.job?.id === data.jobId) {
-      const { item } = slot.job;
+      const { item, timer } = slot.job;
+      clearTimeout(timer);
       slot.job = null;
       if (items.has(item) && item.jobId === data.jobId) finish(item, data);
     }
     pump();
   };
   function failed() {
+    clearTimeout(slot.job?.timer);
     worker.terminate();
     slot.ready = false;
     slot.failed = true;
@@ -156,6 +173,7 @@ function enqueue(item) {
 function cancelObsolete() {
   for (const slot of [...workers]) {
     if (!slot.job || (items.has(slot.job.item) && slot.job.id === slot.job.item.jobId)) continue;
+    clearTimeout(slot.job.timer);
     slot.worker.onmessage = slot.worker.onerror = null;
     slot.worker.terminate();
     workers.splice(workers.indexOf(slot), 1);
@@ -241,10 +259,19 @@ async function intake(readFiles) {
         skipped++;
         continue;
       }
+      if (file.size > MAX_FILE_BYTES) {
+        skipped++;
+        continue;
+      }
+      if (items.size >= MAX_BATCH_FILES) {
+        skipped++;
+        continue;
+      }
       let bytes;
       try { bytes = new Uint8Array(await file.arrayBuffer()); }
       catch { skipped++; continue; }
       if (token !== session) return;
+      if (bytes.length > MAX_FILE_BYTES) { skipped++; continue; }
       const fmt = format(bytes);
       if (!fmt) { skipped++; continue; }
       const name = (file.name || 'pasted.png').replace(/[/\\]/g, '_');
@@ -273,21 +300,25 @@ async function collectDrop(transfer) {
   // DataTransfer access expires at the first await. Directory readers are paged.
   const files = [];
   const entries = Array.from(transfer.items || [], i => i.webkitGetAsEntry?.()).filter(Boolean);
-  if (!entries.length) return [...transfer.files];
-  async function walk(entry) {
+  if (!entries.length) return [...transfer.files].slice(0, MAX_BATCH_FILES);
+  const stack = entries.reverse().map(entry => ({ entry, depth: 0 }));
+  while (stack.length && files.length < MAX_BATCH_FILES) {
+    const { entry, depth } = stack.pop();
+    if (depth > MAX_DROP_DEPTH) continue;
     if (entry.isFile) {
       const file = await new Promise(resolve => entry.file(resolve, () => resolve(null)));
       if (file) files.push(file);
     } else if (entry.isDirectory) {
       const reader = entry.createReader();
-      while (true) {
+      while (files.length < MAX_BATCH_FILES) {
         const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
         if (!batch.length) break;
-        for (const child of batch) await walk(child);
+        for (let i = batch.length - 1; i >= 0; i--) {
+          stack.push({ entry: batch[i], depth: depth + 1 });
+        }
       }
     }
   }
-  for (const entry of entries) await walk(entry);
   return files;
 }
 
@@ -696,11 +727,7 @@ $('zip').onclick = () => {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch { notify('Could not build the ZIP. Try a smaller batch.'); }
 };
-$('themeBtn').onclick = () => {
-  theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  applyTheme();
-  try { localStorage.setItem('skissa-theme', theme); } catch {}
-};
+$('themeBtn').onclick = () => window.__skissaTheme?.toggle();
 
 rerun();
 const poolSize = Math.min(6, Math.max(2, navigator.hardwareConcurrency || 4));

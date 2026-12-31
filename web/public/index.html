@@ -9,18 +9,7 @@
   <link rel="icon" href="./mark.svg">
   <link rel="preload" as="font" href="./fonts/lilita-one-400-latin.woff2" type="font/woff2" crossorigin>
   <link rel="preload" as="font" href="./fonts/figtree-latin.woff2" type="font/woff2" crossorigin>
-  <script>
-    const darkQuery = matchMedia('(prefers-color-scheme: dark)');
-    let theme;
-    try { theme = localStorage.getItem('skissa-theme'); } catch {}
-    function applyTheme() {
-      const dark = theme ? theme === 'dark' : darkQuery.matches;
-      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-      document.querySelector('meta[name=theme-color]').content = dark ? '#211737' : '#e8dfff';
-    }
-    applyTheme();
-    darkQuery.addEventListener('change', applyTheme);
-  </script>
+  <script src="./theme.js"></script>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>

@@ -29,10 +29,38 @@ pub extern "C" fn svg_free(ptr: *mut u8, size: usize) {
     }
 }
 
+const MAX_VECTOR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TARGETS: usize = 256;
+
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_num_attr(raw: &str, fallback: &str) -> String {
+    let s = raw.trim();
+    if s.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+        s.to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
 /// Returns 1 if input SVG or Android `<animated-vector>` is animated, 0 if static, -1 on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn svg_is_animated(in_ptr: *const u8, in_len: usize) -> i32 {
-    if in_ptr.is_null() || in_len == 0 {
+    if in_ptr.is_null() || in_len == 0 || in_len > MAX_VECTOR_BYTES {
         return -1;
     }
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
@@ -54,7 +82,7 @@ pub extern "C" fn avd_anim_to_svg(
     out_ptr: *mut u8,
     out_cap: usize,
 ) -> i32 {
-    if in_ptr.is_null() || out_ptr.is_null() || in_len == 0 {
+    if in_ptr.is_null() || out_ptr.is_null() || in_len == 0 || in_len > MAX_VECTOR_BYTES {
         return -1;
     }
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
@@ -64,10 +92,13 @@ pub extern "C" fn avd_anim_to_svg(
     if svg.len() > out_cap {
         return -2;
     }
+    let Ok(len_i32) = i32::try_from(svg.len()) else {
+        return -1;
+    };
     unsafe {
         std::ptr::copy_nonoverlapping(svg.as_ptr(), out_ptr, svg.len());
     }
-    svg.len() as i32
+    len_i32
 }
 
 /// Deterministically rasterize static/animated SVG (or Android `<animated-vector>`) into a raw
@@ -82,7 +113,7 @@ pub extern "C" fn svg_rasterize_to_apng(
     out_ptr: *mut u8,
     out_cap: usize,
 ) -> i32 {
-    if in_ptr.is_null() || out_ptr.is_null() || in_len == 0 {
+    if in_ptr.is_null() || out_ptr.is_null() || in_len == 0 || in_len > MAX_VECTOR_BYTES {
         return -1;
     }
     let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
@@ -103,10 +134,13 @@ pub extern "C" fn svg_rasterize_to_apng(
     if png_or_apng.len() > out_cap {
         return -2;
     }
+    let Ok(len_i32) = i32::try_from(png_or_apng.len()) else {
+        return -1;
+    };
     unsafe {
         std::ptr::copy_nonoverlapping(png_or_apng.as_ptr(), out_ptr, png_or_apng.len());
     }
-    png_or_apng.len() as i32
+    len_i32
 }
 
 fn is_animated_avd(bytes: &[u8]) -> bool {
@@ -126,12 +160,13 @@ fn animated_avd_to_svg_inner(xml: &[u8]) -> Result<Vec<u8>, ()> {
         .ok_or(())?;
     let vector_xml = &text[vec_start..vec_end];
 
-    let vw = extract_attr(vector_xml, "android:viewportWidth").unwrap_or("24");
-    let vh = extract_attr(vector_xml, "android:viewportHeight").unwrap_or("24");
+    let vw = sanitize_num_attr(extract_attr(vector_xml, "android:viewportWidth").unwrap_or("24"), "24");
+    let vh = sanitize_num_attr(extract_attr(vector_xml, "android:viewportHeight").unwrap_or("24"), "24");
 
     let mut anims_by_target: Vec<(String, Vec<String>)> = Vec::new();
     let mut search = &text[vec_end..];
     while let Some(t_start) = search.find("<target") {
+        if anims_by_target.len() >= MAX_TARGETS { break; }
         let rest = &search[t_start..];
         let Some(t_end_rel) = rest.find("</target>") else { break };
         let target_block = &rest[..t_end_rel];
@@ -139,6 +174,7 @@ fn animated_avd_to_svg_inner(xml: &[u8]) -> Result<Vec<u8>, ()> {
             let mut smil_nodes = Vec::new();
             let mut oa_scan = target_block;
             while let Some(oa_pos) = oa_scan.find("<objectAnimator") {
+                if smil_nodes.len() >= 32 { break; }
                 let oa_rest = &oa_scan[oa_pos..];
                 let Some(oa_end) = oa_rest.find('>') else { break };
                 if let Some(smil) = object_animator_to_smil(&oa_rest[..=oa_end]) {
@@ -163,20 +199,20 @@ fn animated_avd_to_svg_inner(xml: &[u8]) -> Result<Vec<u8>, ()> {
         let tag = &rest[..=gt];
         if tag.starts_with("<group") {
             let name = extract_attr(tag, "android:name");
-            let px = extract_attr(tag, "android:pivotX").unwrap_or("0");
-            let py = extract_attr(tag, "android:pivotY").unwrap_or("0");
-            let rot = extract_attr(tag, "android:rotation");
-            let tx = extract_attr(tag, "android:translateX");
-            let ty = extract_attr(tag, "android:translateY");
+            let px = sanitize_num_attr(extract_attr(tag, "android:pivotX").unwrap_or("0"), "0");
+            let py = sanitize_num_attr(extract_attr(tag, "android:pivotY").unwrap_or("0"), "0");
+            let rot = extract_attr(tag, "android:rotation").map(|r| sanitize_num_attr(r, "0"));
+            let tx = extract_attr(tag, "android:translateX").map(|v| sanitize_num_attr(v, "0"));
+            let ty = extract_attr(tag, "android:translateY").map(|v| sanitize_num_attr(v, "0"));
             svg.push_str("<g");
             if let Some(n) = name {
-                svg.push_str(&format!(r#" id="{n}""#));
+                svg.push_str(&format!(r#" id="{}""#, xml_escape_attr(n)));
             }
             let mut tf = String::new();
             if tx.is_some() || ty.is_some() {
-                tf.push_str(&format!("translate({} {}) ", tx.unwrap_or("0"), ty.unwrap_or("0")));
+                tf.push_str(&format!("translate({} {}) ", tx.as_deref().unwrap_or("0"), ty.as_deref().unwrap_or("0")));
             }
-            if let Some(r) = rot {
+            if let Some(ref r) = rot {
                 tf.push_str(&format!("rotate({r} {px} {py})"));
             }
             if !tf.is_empty() {
@@ -184,7 +220,7 @@ fn animated_avd_to_svg_inner(xml: &[u8]) -> Result<Vec<u8>, ()> {
             }
             svg.push('>');
             if let Some(n) = name {
-                attach_target_smil(&mut svg, n, px, py, &anims_by_target);
+                attach_target_smil(&mut svg, n, &px, &py, &anims_by_target);
             }
             if tag.ends_with("/>") {
                 svg.push_str("</g>");
@@ -193,15 +229,17 @@ fn animated_avd_to_svg_inner(xml: &[u8]) -> Result<Vec<u8>, ()> {
             svg.push_str("</g>");
         } else if tag.starts_with("<path") {
             let name = extract_attr(tag, "android:name");
-            let d = extract_attr(tag, "android:pathData").unwrap_or("");
-            let fill = extract_attr(tag, "android:fillColor")
-                .map(android_color_to_svg)
-                .unwrap_or_else(|| "none".to_owned());
-            let stroke = extract_attr(tag, "android:strokeColor").map(android_color_to_svg);
-            let sw = extract_attr(tag, "android:strokeWidth");
-            let fa = extract_attr(tag, "android:fillAlpha");
+            let d = xml_escape_attr(extract_attr(tag, "android:pathData").unwrap_or(""));
+            let fill = xml_escape_attr(
+                &extract_attr(tag, "android:fillColor")
+                    .map(android_color_to_svg)
+                    .unwrap_or_else(|| "none".to_owned()),
+            );
+            let stroke = extract_attr(tag, "android:strokeColor").map(|c| xml_escape_attr(&android_color_to_svg(c)));
+            let sw = extract_attr(tag, "android:strokeWidth").map(|w| sanitize_num_attr(w, "1"));
+            let fa = extract_attr(tag, "android:fillAlpha").map(|a| sanitize_num_attr(a, "1"));
             svg.push_str(&format!(r#"<path d="{d}" fill="{fill}""#));
-            if let Some(n) = name { svg.push_str(&format!(r#" id="{n}""#)); }
+            if let Some(n) = name { svg.push_str(&format!(r#" id="{}""#, xml_escape_attr(n))); }
             if let Some(sc) = stroke { svg.push_str(&format!(r#" stroke="{sc}""#)); }
             if let Some(w) = sw { svg.push_str(&format!(r#" stroke-width="{w}""#)); }
             if let Some(a) = fa { svg.push_str(&format!(r#" fill-opacity="{a}""#)); }
@@ -231,16 +269,18 @@ fn attach_target_smil(svg: &mut String, name: &str, px: &str, py: &str, map: &[(
 
 fn object_animator_to_smil(tag: &str) -> Option<String> {
     let prop = extract_attr(tag, "android:propertyName")?;
-    let from = extract_attr(tag, "android:valueFrom")?;
-    let to = extract_attr(tag, "android:valueTo")?;
-    let dur_ms: u64 = extract_attr(tag, "android:duration").and_then(|s| s.parse().ok()).unwrap_or(1000);
-    let delay_ms: u64 = extract_attr(tag, "android:startOffset").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let from_raw = extract_attr(tag, "android:valueFrom")?;
+    let to_raw = extract_attr(tag, "android:valueTo")?;
+    let dur_ms: u64 = extract_attr(tag, "android:duration").and_then(|s| s.parse().ok()).unwrap_or(1000).clamp(16, 60_000);
+    let delay_ms: u64 = extract_attr(tag, "android:startOffset").and_then(|s| s.parse().ok()).unwrap_or(0).min(60_000);
     let repeat = match extract_attr(tag, "android:repeatCount") {
         Some("-1") | Some("infinite") => "indefinite".to_owned(),
-        Some(n) if n.parse::<u32>().is_ok() => (n.parse::<u32>().unwrap_or(0) + 1).to_string(),
+        Some(n) if n.parse::<u32>().is_ok() => (n.parse::<u32>().unwrap_or(0).min(100) + 1).to_string(),
         _ => "indefinite".to_owned(),
     };
     let begin = if delay_ms > 0 { format!(r#" begin="{delay_ms}ms""#) } else { String::new() };
+    let from = sanitize_num_attr(from_raw, "0");
+    let to = sanitize_num_attr(to_raw, "0");
     match prop {
         "rotation" => Some(format!(r#"<animateTransform attributeName="transform" type="rotate" from="{from} __PX__ __PY__" to="{to} __PX__ __PY__" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#)),
         "scaleX" | "scaleY" => Some(format!(r#"<animateTransform attributeName="transform" type="scale" from="{from}" to="{to}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}" additive="sum"/>"#)),
@@ -249,8 +289,8 @@ fn object_animator_to_smil(tag: &str) -> Option<String> {
         "alpha" => Some(format!(r#"<animate attributeName="opacity" from="{from}" to="{to}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#)),
         "fillAlpha" => Some(format!(r#"<animate attributeName="fill-opacity" from="{from}" to="{to}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#)),
         "strokeAlpha" => Some(format!(r#"<animate attributeName="stroke-opacity" from="{from}" to="{to}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#)),
-        "fillColor" => Some(format!(r#"<animate attributeName="fill" from="{}" to="{}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#, android_color_to_svg(from), android_color_to_svg(to))),
-        "strokeColor" => Some(format!(r#"<animate attributeName="stroke" from="{}" to="{}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#, android_color_to_svg(from), android_color_to_svg(to))),
+        "fillColor" => Some(format!(r#"<animate attributeName="fill" from="{}" to="{}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#, xml_escape_attr(&android_color_to_svg(from_raw)), xml_escape_attr(&android_color_to_svg(to_raw)))),
+        "strokeColor" => Some(format!(r#"<animate attributeName="stroke" from="{}" to="{}" dur="{dur_ms}ms"{begin} repeatCount="{repeat}"/>"#, xml_escape_attr(&android_color_to_svg(from_raw)), xml_escape_attr(&android_color_to_svg(to_raw)))),
         _ => None,
     }
 }

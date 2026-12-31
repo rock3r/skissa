@@ -1,6 +1,7 @@
 # Build outputs
 engine/skissa_png
 engine/skissa_png.wasm
+svg-wasm/target/
 .blood/
 .wrangler/
 .impeccable/

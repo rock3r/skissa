@@ -217,7 +217,7 @@ pub fn decode_apng(data: [u8]) -> DecodedApng fails { PngOptError } {
     }
     let w = read_u32_be_apng(data, 16u64)
     let h = read_u32_be_apng(data, 20u64)
-    if w == 0u32 || h == 0u32 {
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 || w.to_u64() * h.to_u64() > 33554432u64 {
         fail PngOptError.InvalidDimensions
     }
     let ihdr_tail = data[24u64..29u64].to_vec()
@@ -263,6 +263,15 @@ pub fn decode_apng(data: [u8]) -> DecodedApng fails { PngOptError } {
                 delay_den: read_u16_be(body, 22u64),
                 dispose_op: body[24u64],
                 blend_op: body[25u64],
+            }
+            if fc.w == 0u32 || fc.h == 0u32
+                || fc.x_off.to_u64() + fc.w.to_u64() > w.to_u64()
+                || fc.y_off.to_u64() + fc.h.to_u64() > h.to_u64()
+            {
+                fail PngOptError.DecodeFailed { msg: "APNG fcTL frame exceeds canvas bounds" }
+            }
+            if fctls.len() >= 300u64 || w.to_u64() * h.to_u64() * (fctls.len() + 1u64) > 67108864u64 {
+                fail PngOptError.DecodeFailed { msg: "APNG exceeds frame or memory budget" }
             }
             fctls.push(move fc)
             frame_zlibs.push([])
@@ -364,16 +373,9 @@ priv fn pixels_visually_eq(a: [u8], b: [u8]) -> bool {
 }
 
 priv fn pix_eq_at(a: [u8], b: [u8], p: u64) -> bool {
-    let aa = a[p + 3u64]
-    let ba = b[p + 3u64]
-    if aa != ba {
-        return false
-    }
-    if aa == 0u8 {
-        true
-    } else {
-        a[p] == b[p] && a[p + 1u64] == b[p + 1u64] && a[p + 2u64] == b[p + 2u64]
-    }
+    let x = std.bytes.load_u32_le(a, p)
+    let y = std.bytes.load_u32_le(b, p)
+    x == y || ((x | y) >> 24u32) == 0u32
 }
 
 /// Deduplicate consecutive identical frames by summing their rational delays.
@@ -421,8 +423,15 @@ priv fn compute_dirty_rect(base: [u8], target: [u8], w: u64, h: u64) -> DirtyRec
 
     for y in 0..h {
         let row = y * w
-        for x in 0..w {
+        let x = 0u64
+        while x < w {
             let p = (row + x) * 4u64
+            // Fast-forward unchanged pairs without assuming anything about
+            // invisible RGB. A mismatch still needs visual comparison.
+            if x + 1u64 < w && std.bytes.load_u64_le(base, p) == std.bytes.load_u64_le(target, p) {
+                x += 2u64
+                continue
+            }
             if !pix_eq_at(base, target, p) {
                 changed += 1u64
                 if x < min_x { min_x = x }
@@ -434,6 +443,7 @@ priv fn compute_dirty_rect(base: [u8], target: [u8], w: u64, h: u64) -> DirtyRec
                     can_over = false
                 }
             }
+            x += 1u64
         }
     }
 
@@ -1356,4 +1366,14 @@ pub fn verify_lossless_apng(orig_bytes: [u8], opt_bytes: [u8]) -> bool fails { P
         }
     }
     true
+}
+
+test "dirty bounds handle odd widths, invisible RGB, and erased pixels" {
+    let src: Vec<u8> = Vec.filled(24u64, 0u8)
+    let dst: Vec<u8> = Vec.filled(24u64, 0u8)
+    src[0u64] = 9u8
+    src[23u64] = 255u8
+    let r = compute_dirty_rect(src.view_of(), dst.view_of(), 3u64, 2u64)
+    assert r.changed_pixels == 1u64 && r.x0 == 2u64 && r.y0 == 1u64
+    assert !r.can_blend_over
 }

@@ -124,19 +124,18 @@ priv fn score_minsum(row: [u8]) -> u64 {
     sum
 }
 
-priv fn score_entropy_bits(row: [u8], freq: [u64], total: u64) -> f64 {
+priv fn score_entropy_bits(row: [u8], logs: [f64], total: u64) -> f64 {
     // Incremental cross-entropy estimate using global byte counts + Laplace smoothing
     let denom = (total + 256u64).to_f64()
     let log_denom = std.f64.ln(denom)
     let cost: f64 = 0.0
     for i in 1..row.len() {
-        let c = (freq[row[i].to_u64()] + 1u64).to_f64()
-        cost += log_denom - std.f64.ln(c)
+        cost += log_denom - logs[row[i].to_u64()]
     }
     cost
 }
 
-priv fn score_bigent(row: [u8], big_freq: [u32], total_bigs: u64) -> f64 {
+priv fn score_bigent(row: [u8], logs: [f64], total_bigs: u64) -> f64 {
     // Incremental bigram cross-entropy (like oxipng's BigEnt — captures RGB channel pair correlations!)
     if row.len() < 3u64 {
         return 0.0
@@ -146,8 +145,7 @@ priv fn score_bigent(row: [u8], big_freq: [u32], total_bigs: u64) -> f64 {
     let cost: f64 = 0.0
     for i in 1..row.len() - 1u64 {
         let key = (row[i].to_u64() << 8u64) | row[i + 1u64].to_u64()
-        let c = (big_freq[key].to_u64() + 1u64).to_f64()
-        cost += log_denom - std.f64.ln(c)
+        cost += log_denom - logs[key]
     }
     cost
 }
@@ -309,6 +307,11 @@ pub fn filter_image(
     let freq: Vec<u64> = Vec.filled(256u64, 0u64)
     let total_bytes: u64 = 0u64
     let seen: Vec<u32> = if strategy == .Bigrams || strategy == .BigEnt { Vec.filled(65536u64, 0u32) } else { [] }
+    // Cache ln(count + 1) across all five probes. Negative marks counts
+    // changed by the winning row; refresh each distinct key only once.
+    let logs: Vec<f64> = if strategy == .Entropy { Vec.filled(256u64, 0.0) }
+        else if strategy == .BigEnt { Vec.filled(65536u64, 0.0) } else { [] }
+    let dirty: Vec<u64> = []
     let stamp: u32 = 0u32
     let head: Vec<u64> = if strategy == .LzCost { Vec.filled(16384u64, 0u64) } else { [] }
 
@@ -347,7 +350,7 @@ pub fn filter_image(
                     }
                 }
                 .Entropy => {
-                    let sc = score_entropy_bits(tmp.view_of(), freq.view_of(), total_bytes)
+                    let sc = score_entropy_bits(tmp.view_of(), logs.view_of(), total_bytes)
                     if sc < best_score_f {
                         best_score_f = sc
                         true
@@ -367,7 +370,7 @@ pub fn filter_image(
                     }
                 }
                 .BigEnt => {
-                    let sc = score_bigent(tmp.view_of(), seen.view_of(), total_bytes)
+                    let sc = score_bigent(tmp.view_of(), logs.view_of(), total_bytes)
                     if sc < best_score_f {
                         best_score_f = sc
                         true
@@ -433,6 +436,10 @@ pub fn filter_image(
             for k in 1..stride {
                 let b = best_row[k].to_u64()
                 freq[b] = freq[b] + 1u64
+                if strategy == .Entropy && logs[b] >= 0.0 {
+                    logs[b] = -1.0
+                    dirty.push(b)
+                }
             }
             total_bytes += row_bytes
         }
@@ -440,9 +447,19 @@ pub fn filter_image(
             for k in 1..stride - 1u64 {
                 let key = (best_row[k].to_u64() << 8u64) | best_row[k + 1u64].to_u64()
                 seen[key] = seen[key] + 1u32
+                if logs[key] >= 0.0 {
+                    logs[key] = -1.0
+                    dirty.push(key)
+                }
             }
             total_bytes += stride - 2u64
         }
+        for i in 0..dirty.len() {
+            let key = dirty[i]
+            let count = if strategy == .Entropy { freq[key] } else { seen[key].to_u64() }
+            logs[key] = std.f64.ln((count + 1u64).to_f64())
+        }
+        dirty.clear()
         if strategy == .LzCost && stride >= 3u64 {
             for k in 0..stride - 2u64 {
                 let hval = hash3(best_row[k], best_row[k + 1u64], best_row[k + 2u64])

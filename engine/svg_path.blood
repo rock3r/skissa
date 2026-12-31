@@ -172,7 +172,9 @@ priv fn append_num_token(mut out: str, tok: str, prev_had_dot: bool, force_space
     tok.contains(".")
 }
 
-priv fn format_num_list(nums: [f64], decimals: u8, avd_arc_flags: bool) -> str {
+// Reuse the shorter serialized candidate verbatim. Only its first separator
+// depends on preceding output; only its final token controls the next one.
+priv fn format_num_list(nums: [f64], decimals: u8, avd_arc_flags: bool) -> (str, bool) {
     let out: str = ""
     let prev_dot = false
     for i in 0..nums.len() {
@@ -181,7 +183,7 @@ priv fn format_num_list(nums: [f64], decimals: u8, avd_arc_flags: bool) -> str {
         let force_sp = avd_arc_flags && (i == 4u64 || i == 5u64)
         prev_dot = append_num_token(mut out, tok, prev_dot, force_sp)
     }
-    out
+    (move out, prev_dot)
 }
 
 priv fn round_to(val: f64, decimals: u8) -> f64 {
@@ -215,8 +217,14 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
     let sx: f64 = 0.0
     let sy: f64 = 0.0
     let first_move = true
+    let iter_count: u64 = 0u64
 
     while true {
+        iter_count += 1u64
+        if iter_count > 65536u64 {
+            return d.clone()
+        }
+        let iter_start = pos
         skip_sep(bytes.view_of(), mut pos)
         if pos >= n {
             break
@@ -224,8 +232,8 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
         if is_cmd_letter(bytes[pos]) {
             cur_cmd = bytes[pos]
             pos += 1u64
-        } else if cur_cmd == 0u8 {
-            // Malformed path — return original safely
+        } else if cur_cmd == 0u8 || (iter_count > 1u64 && pos == iter_start) {
+            // Malformed or stalled path — return original safely
             return d.clone()
         }
 
@@ -251,14 +259,14 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
 
             if first_move {
                 out.push("M")
-                let body = format_num_list([rnx, rny], decimals, false)
+                let (body, _) = format_num_list([rnx, rny], decimals, false)
                 out.push(body)
                 prev_had_dot = body.contains(".")
                 last_emitted_cmd = 77u8
                 first_move = false
             } else {
-                let abs_body = format_num_list([rnx, rny], decimals, false)
-                let rel_body = format_num_list([round_to(rnx - cx, decimals), round_to(rny - cy, decimals)], decimals, false)
+                let (abs_body, _) = format_num_list([rnx, rny], decimals, false)
+                let (rel_body, _) = format_num_list([round_to(rnx - cx, decimals), round_to(rny - cy, decimals)], decimals, false)
                 if rel_body.len() < abs_body.len() {
                     out.push("m")
                     out.push(rel_body)
@@ -345,8 +353,8 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
                 }
             } else {
                 // Diagonal segment -> L or l (note M implicitly repeats L, m implicitly repeats l!)
-                let abs_b = format_num_list([rnx, rny], decimals, false)
-                let rel_b = format_num_list([dx, dy], decimals, false)
+                let (abs_b, abs_b_dot) = format_num_list([rnx, rny], decimals, false)
+                let (rel_b, rel_b_dot) = format_num_list([dx, dy], decimals, false)
                 let abs_omit = last_emitted_cmd == 76u8 || last_emitted_cmd == 77u8
                 let rel_omit = last_emitted_cmd == 108u8 || last_emitted_cmd == 109u8
                 let abs_cost = abs_b.len() + (if abs_omit { 1u64 } else { 1u64 })
@@ -357,16 +365,16 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
                         last_emitted_cmd = 108u8
                         prev_had_dot = false
                     }
-                    prev_had_dot = append_num_token(mut out, format_compact_num(dx, decimals), prev_had_dot, false)
-                    prev_had_dot = append_num_token(mut out, format_compact_num(dy, decimals), prev_had_dot, false)
+                    let _ = append_num_token(mut out, rel_b, prev_had_dot, false)
+                    prev_had_dot = rel_b_dot
                 } else {
                     if !abs_omit {
                         out.push("L")
                         last_emitted_cmd = 76u8
                         prev_had_dot = false
                     }
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rnx, decimals), prev_had_dot, false)
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rny, decimals), prev_had_dot, false)
+                    let _ = append_num_token(mut out, abs_b, prev_had_dot, false)
+                    prev_had_dot = abs_b_dot
                 }
             }
             cx = rnx
@@ -396,26 +404,24 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
                 round_to(x2 - cx, decimals), round_to(y2 - cy, decimals),
                 round_to(x - cx, decimals), round_to(y - cy, decimals),
             ]
-            let abs_s = format_num_list(abs_nums, decimals, false)
-            let rel_s = format_num_list(rel_nums, decimals, false)
+            let (abs_s, abs_s_dot) = format_num_list(abs_nums, decimals, false)
+            let (rel_s, rel_s_dot) = format_num_list(rel_nums, decimals, false)
             if rel_s.len() <= abs_s.len() {
                 if last_emitted_cmd != 99u8 {
                     out.push("c")
                     last_emitted_cmd = 99u8
                     prev_had_dot = false
                 }
-                for k in 0..6u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, rel_s, prev_had_dot, false)
+                prev_had_dot = rel_s_dot
             } else {
                 if last_emitted_cmd != 67u8 {
                     out.push("C")
                     last_emitted_cmd = 67u8
                     prev_had_dot = false
                 }
-                for k in 0..6u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, abs_s, prev_had_dot, false)
+                prev_had_dot = abs_s_dot
             }
             cx = x
             cy = y
@@ -440,26 +446,24 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
                 round_to(x1 - cx, decimals), round_to(y1 - cy, decimals),
                 round_to(x - cx, decimals), round_to(y - cy, decimals),
             ]
-            let abs_s = format_num_list(abs_nums, decimals, false)
-            let rel_s = format_num_list(rel_nums, decimals, false)
+            let (abs_s, abs_s_dot) = format_num_list(abs_nums, decimals, false)
+            let (rel_s, rel_s_dot) = format_num_list(rel_nums, decimals, false)
             if rel_s.len() <= abs_s.len() {
                 if last_emitted_cmd != lo_cmd {
                     out.push(if lo_cmd == 115u8 { "s" } else { "q" })
                     last_emitted_cmd = lo_cmd
                     prev_had_dot = false
                 }
-                for k in 0..4u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, rel_s, prev_had_dot, false)
+                prev_had_dot = rel_s_dot
             } else {
                 if last_emitted_cmd != up_cmd {
                     out.push(if up_cmd == 83u8 { "S" } else { "Q" })
                     last_emitted_cmd = up_cmd
                     prev_had_dot = false
                 }
-                for k in 0..4u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, abs_s, prev_had_dot, false)
+                prev_had_dot = abs_s_dot
             }
             cx = x
             cy = y
@@ -475,26 +479,24 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
             let y = round_to(if is_rel { cy + a2 } else { a2 }, decimals)
             let abs_nums: [f64; 2] = [x, y]
             let rel_nums: [f64; 2] = [round_to(x - cx, decimals), round_to(y - cy, decimals)]
-            let abs_s = format_num_list(abs_nums, decimals, false)
-            let rel_s = format_num_list(rel_nums, decimals, false)
+            let (abs_s, abs_s_dot) = format_num_list(abs_nums, decimals, false)
+            let (rel_s, rel_s_dot) = format_num_list(rel_nums, decimals, false)
             if rel_s.len() <= abs_s.len() {
                 if last_emitted_cmd != 116u8 {
                     out.push("t")
                     last_emitted_cmd = 116u8
                     prev_had_dot = false
                 }
-                for k in 0..2u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, rel_s, prev_had_dot, false)
+                prev_had_dot = rel_s_dot
             } else {
                 if last_emitted_cmd != 84u8 {
                     out.push("T")
                     last_emitted_cmd = 84u8
                     prev_had_dot = false
                 }
-                for k in 0..2u64 {
-                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
-                }
+                let _ = append_num_token(mut out, abs_s, prev_had_dot, false)
+                prev_had_dot = abs_s_dot
             }
             cx = x
             cy = y
@@ -518,28 +520,24 @@ pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
             let rrot = round_to(rot, decimals)
             let abs_nums: [f64; 7] = [rrx, rry, rrot, laf, swf, x, y]
             let rel_nums: [f64; 7] = [rrx, rry, rrot, laf, swf, round_to(x - cx, decimals), round_to(y - cy, decimals)]
-            let abs_s = format_num_list(abs_nums, decimals, avd_safe)
-            let rel_s = format_num_list(rel_nums, decimals, avd_safe)
+            let (abs_s, abs_s_dot) = format_num_list(abs_nums, decimals, avd_safe)
+            let (rel_s, rel_s_dot) = format_num_list(rel_nums, decimals, avd_safe)
             if rel_s.len() <= abs_s.len() {
                 if last_emitted_cmd != 97u8 {
                     out.push("a")
                     last_emitted_cmd = 97u8
                     prev_had_dot = false
                 }
-                for k in 0..7u64 {
-                    let fsp = avd_safe && (k == 4u64 || k == 5u64)
-                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, fsp)
-                }
+                let _ = append_num_token(mut out, rel_s, prev_had_dot, false)
+                prev_had_dot = rel_s_dot
             } else {
                 if last_emitted_cmd != 65u8 {
                     out.push("A")
                     last_emitted_cmd = 65u8
                     prev_had_dot = false
                 }
-                for k in 0..7u64 {
-                    let fsp = avd_safe && (k == 4u64 || k == 5u64)
-                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, fsp)
-                }
+                let _ = append_num_token(mut out, abs_s, prev_had_dot, false)
+                prev_had_dot = abs_s_dot
             }
             cx = x
             cy = y
