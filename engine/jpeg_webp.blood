@@ -1,0 +1,422 @@
+namespace skissa_png
+
+pub fn is_jpeg_bytes(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0u64] == 0xffu8 && data[1u64] == 0xd8u8 && data[2u64] == 0xffu8
+}
+
+pub fn is_webp_bytes(data: [u8]) -> bool {
+    data.len() >= 12u64
+        && data[0u64] == 82u8 && data[1u64] == 73u8 && data[2u64] == 70u8 && data[3u64] == 70u8 // RIFF
+        && data[8u64] == 87u8 && data[9u64] == 69u8 && data[10u64] == 66u8 && data[11u64] == 80u8 // WEBP
+}
+
+/// Losslessly strip non-essential JPEG APP/COM segments (EXIF, XMP, IPTC, Photoshop, comments)
+/// while preserving JFIF (APP0), Adobe color transform (APP14), and optionally ICC_PROFILE (APP2).
+/// Entropy-coded scan data is copied byte-for-byte verbatim!
+pub fn strip_jpeg_metadata(data: [u8], keep_color_chunks: bool) -> Vec<u8> {
+    if !is_jpeg_bytes(data) {
+        return data.to_vec()
+    }
+    let n = data.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push(0xffu8)
+    out.push(0xd8u8)
+    let pos: u64 = 2u64
+
+    while pos + 1u64 < n {
+        if data[pos] != 0xffu8 {
+            // Unexpected byte — fall back safely to original
+            return data.to_vec()
+        }
+        while pos < n && data[pos] == 0xffu8 {
+            pos += 1u64
+        }
+        if pos >= n { break }
+        let marker = data[pos]
+        pos += 1u64
+
+        if marker == 0xd9u8 {
+            // EOI
+            out.push(0xffu8)
+            out.push(0xd9u8)
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+            // Standalone markers (TEM, RST0..RST7)
+            out.push(0xffu8)
+            out.push(marker)
+            continue
+        }
+        if pos + 2u64 > n {
+            return data.to_vec()
+        }
+        let seg_len = ((data[pos].to_u64() << 8u64) | data[pos + 1u64].to_u64())
+        if seg_len < 2u64 || pos + seg_len > n {
+            return data.to_vec()
+        }
+        let seg_end = pos + seg_len
+
+        // Decide whether to strip APP1..APP15 or COM (0xFE)
+        let is_icc = marker == 0xe2u8
+            && seg_len >= 16u64
+            && data[pos + 2u64] == 73u8 // 'I'
+            && data[pos + 3u64] == 67u8 // 'C'
+            && data[pos + 4u64] == 67u8 // 'C'
+            && data[pos + 5u64] == 95u8 // '_'
+        let strip = marker == 0xfeu8
+            || (marker >= 0xe1u8 && marker <= 0xefu8 && marker != 0xeeu8 && !(keep_color_chunks && is_icc))
+
+        if !strip {
+            out.push(0xffu8)
+            out.push(marker)
+            for i in pos..seg_end {
+                out.push(data[i])
+            }
+        }
+        pos = seg_end
+
+        if marker == 0xdau8 {
+            // SOS: copy entropy-coded scan bytes until next non-stuffed, non-RST marker!
+            while pos < n {
+                if data[pos] == 0xffu8 && pos + 1u64 < n {
+                    let nxt = data[pos + 1u64]
+                    if nxt == 0x00u8 || (nxt >= 0xd0u8 && nxt <= 0xd7u8) {
+                        out.push(data[pos])
+                        out.push(nxt)
+                        pos += 2u64
+                        continue
+                    }
+                    if nxt == 0xffu8 {
+                        out.push(0xffu8)
+                        pos += 1u64
+                        continue
+                    }
+                    // Next real marker reached (e.g. EOI or next progressive scan!)
+                    break
+                }
+                out.push(data[pos])
+                pos += 1u64
+            }
+        }
+    }
+
+    if out.len() < data.len() { out } else { data.to_vec() }
+}
+
+/// Flatten any alpha channel over white for JPEG encoding (since JPEG has no alpha).
+priv fn flatten_rgba_white(img: image.Image) -> image.Image {
+    let npix = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(npix * 4u64)
+    for i in 0..npix {
+        let p = i * 4u64
+        let a = img.pixels[p + 3u64].to_u64()
+        if a == 255u64 {
+            out.push(img.pixels[p])
+            out.push(img.pixels[p + 1u64])
+            out.push(img.pixels[p + 2u64])
+            out.push(255u8)
+        } else if a == 0u64 {
+            out.push(255u8); out.push(255u8); out.push(255u8); out.push(255u8)
+        } else {
+            let inv = 255u64 - a
+            let r = (img.pixels[p].to_u64() * a + 255u64 * inv + 127u64) / 255u64
+            let g = (img.pixels[p + 1u64].to_u64() * a + 255u64 * inv + 127u64) / 255u64
+            let b = (img.pixels[p + 2u64].to_u64() * a + 255u64 * inv + 127u64) / 255u64
+            out.push(r.to_u8()); out.push(g.to_u8()); out.push(b.to_u8()); out.push(255u8)
+        }
+    }
+    image.Image { w: img.w, h: img.h, pixels: move out }
+}
+
+/// Perceptually-targeted JPEG encoding: binary-searches quality in [58..92] using Oklab RMSE
+/// & worst 8x8 local block ΔE so easy images compress tightly while detailed images keep fidelity.
+pub fn encode_jpeg_perceptual(src: image.Image, aggressive: bool) -> (Vec<u8>, u32, QualityReport) fails { PngOptError } {
+    let flat = flatten_rgba_white(src)
+    let wu = flat.w.to_u64()
+    let hu = flat.h.to_u64()
+    let lut = build_srgb_lut()
+
+    let max_rmse: f64 = if aggressive { 0.016 } else { 0.010 }
+    let max_blk: f64 = if aggressive { 0.065 } else { 0.045 }
+
+    let lo: u32 = if aggressive { 58u32 } else { 70u32 }
+    let hi: u32 = 92u32
+    let best_bytes: Vec<u8> = []
+    let best_q: u32 = hi
+    let best_qr = QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 }
+
+    let caps = image.Caps {}
+    for _ in 0..5u64 {
+        let mid = (lo + hi) / 2u32
+        let cand = image.jpeg.encode_420(flat, mid) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "jpeg.encode_420 failed" }
+        }
+        let dec = image.decode(cand.view_of(), caps) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "jpeg roundtrip decode failed" }
+        }
+        let qr = evaluate_quality(flat.pixels.view_of(), dec.pixels.view_of(), wu, hu, lut.view_of())
+        if qr.global_rmse <= max_rmse && qr.worst_block_de <= max_blk {
+            best_bytes = move cand
+            best_q = mid
+            best_qr = qr
+            if mid <= lo { break }
+            hi = mid - 1u32
+        } else {
+            if mid >= hi { break }
+            lo = mid + 1u32
+        }
+    }
+
+    if best_bytes.len() == 0u64 {
+        best_q = 90u32
+        best_bytes = image.jpeg.encode_420(flat, best_q) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "jpeg.encode_420 fallback failed" }
+        }
+    }
+    (best_bytes, best_q, best_qr)
+}
+
+pub fn optimize_jpeg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let stripped = strip_jpeg_metadata(input_bytes, options.keep_color_chunks)
+    let best_bytes = move stripped
+    let lossless_bytes = best_bytes.len()
+    let mode: str = if best_bytes.len() < input_bytes.len() { "jpeg-strip" } else { "unchanged" }
+    let note: str = "lossless metadata strip"
+    let used_auto = false
+    let final_q = QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 }
+
+    if options.auto_index {
+        let caps = image.Caps {}
+        let img = image.decode(input_bytes, caps) catch {
+            _ => fail PngOptError.DecodeFailed { msg: "jpeg_decode failed" }
+        }
+        let aggressive = options.auto_index_cfg.max_global_rmse > 0.01
+        let (reenc, q_used, qr) = encode_jpeg_perceptual(img, aggressive)?
+        if reenc.len() < best_bytes.len() {
+            best_bytes = move reenc
+            mode = "jpeg-perceptual"
+            used_auto = true
+            final_q = qr
+            note = "jpeg q=${q_used} (rmse=${qr.global_rmse}, worst8x8=${qr.worst_block_de})"
+        }
+    }
+
+    let flen = best_bytes.len()
+    OptimizeSummary {
+        bytes: move best_bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes,
+        final_bytes: flen,
+        mode: move mode,
+        filter_name: "4:2:0-DCT",
+        palette_order: "-",
+        color_type: 2u8,
+        bit_depth: 8u8,
+        palette_colors: 0u64,
+        used_auto_index: used_auto,
+        auto_index_note: move note,
+        quality: final_q,
+    }
+}
+
+/// Optimize a WebP image using Blood's VP8L lossless encoder (+ optional UI-aware Oklab indexing).
+pub fn optimize_webp(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let caps = image.Caps {}
+    let img = image.decode(input_bytes, caps) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "webp decode failed" }
+    }
+    let clean_px = clean_dirty_alpha_zero(img.pixels.view_of())
+    let clean_img = image.Image { w: img.w, h: img.h, pixels: move clean_px }
+
+    let enc_ll = image.webp_encode(clean_img) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "webp_encode failed" }
+    }
+    let best_bytes = if enc_ll.len() < input_bytes.len() { move enc_ll } else { input_bytes.to_vec() }
+    let lossless_bytes = best_bytes.len()
+    let mode: str = if best_bytes.len() < input_bytes.len() { "webp-lossless" } else { "unchanged" }
+    let note: str = "vp8l lossless"
+    let used_auto = false
+    let final_q = QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 }
+
+    if options.auto_index {
+        let wu = clean_img.w.to_u64()
+        let hu = clean_img.h.to_u64()
+        let lut = build_srgb_lut()
+        let flat = detect_flat_mask(clean_img.pixels.view_of(), wu, hu)
+        let cfg = options.auto_index_cfg
+        let pal = build_ui_palette(clean_img.pixels.view_of(), flat.view_of(), wu, hu, 256u64, lut.view_of())
+        let idx = map_pixels_selective_dither(clean_img.pixels.view_of(), flat.view_of(), wu, hu, pal.view_of(), cfg.dither_strength, lut.view_of())
+        let recon = indexed_to_rgba(idx)
+        let qr = evaluate_quality(clean_img.pixels.view_of(), recon.view_of(), wu, hu, lut.view_of())
+        if passes_quality_gate(qr, cfg) {
+            let q_img = image.Image { w: clean_img.w, h: clean_img.h, pixels: move recon }
+            let enc_q = image.webp_encode(q_img) catch {
+                _ => fail PngOptError.DecodeFailed { msg: "webp_encode quantized failed" }
+            }
+            let thresh = (best_bytes.len().to_f64() * (1.0 - cfg.min_savings_ratio)).to_u64()
+            if enc_q.len() <= thresh {
+                best_bytes = move enc_q
+                mode = "webp-auto-index"
+                used_auto = true
+                final_q = qr
+                note = "vp8l indexed (${idx.palette.len()}c, rmse=${qr.global_rmse})"
+            }
+        }
+    }
+
+    let flen = best_bytes.len()
+    OptimizeSummary {
+        bytes: move best_bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes,
+        final_bytes: flen,
+        mode: move mode,
+        filter_name: "VP8L",
+        palette_order: "-",
+        color_type: 6u8,
+        bit_depth: 8u8,
+        palette_colors: 0u64,
+        used_auto_index: used_auto,
+        auto_index_note: move note,
+        quality: final_q,
+    }
+}
+
+/// Decode any supported still raster (PNG, GIF frame 0, JPEG, WebP) to RGBA8 `image.Image`.
+pub fn decode_any_raster(data: [u8]) -> image.Image fails { PngOptError } {
+    if is_gif_bytes(data) {
+        let g = decode_gif(data)?
+        return image.Image { w: g.w, h: g.h, pixels: g.frames[0u64].rgba.view_of().to_vec() }
+    }
+    let caps = image.Caps {}
+    image.decode(data, caps) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "failed decoding raster image" }
+    }
+}
+
+/// Cross-convert any raster (PNG/GIF/JPEG/WebP) into optimized lossless/auto-indexed WebP (VP8L).
+pub fn convert_to_webp(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let img = decode_any_raster(input_bytes)?
+    let clean_px = clean_dirty_alpha_zero(img.pixels.view_of())
+    let clean_img = image.Image { w: img.w, h: img.h, pixels: move clean_px }
+
+    let out = image.webp_encode(clean_img) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "webp_encode failed" }
+    }
+    let mode: str = "->webp"
+    let note: str = "vp8l lossless"
+    let final_q = QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 }
+    let used_auto = false
+
+    if options.auto_index {
+        let wu = clean_img.w.to_u64()
+        let hu = clean_img.h.to_u64()
+        let lut = build_srgb_lut()
+        let flat = detect_flat_mask(clean_img.pixels.view_of(), wu, hu)
+        let cfg = options.auto_index_cfg
+        let pal = build_ui_palette(clean_img.pixels.view_of(), flat.view_of(), wu, hu, 256u64, lut.view_of())
+        let idx = map_pixels_selective_dither(clean_img.pixels.view_of(), flat.view_of(), wu, hu, pal.view_of(), cfg.dither_strength, lut.view_of())
+        let recon = indexed_to_rgba(idx)
+        let qr = evaluate_quality(clean_img.pixels.view_of(), recon.view_of(), wu, hu, lut.view_of())
+        if passes_quality_gate(qr, cfg) {
+            let q_img = image.Image { w: clean_img.w, h: clean_img.h, pixels: move recon }
+            let enc_q = image.webp_encode(q_img) catch {
+                _ => fail PngOptError.DecodeFailed { msg: "webp_encode quantized failed" }
+            }
+            if enc_q.len() < out.len() {
+                out = move enc_q
+                mode = "->webp-indexed"
+                used_auto = true
+                final_q = qr
+                note = "vp8l indexed (${idx.palette.len()}c)"
+            }
+        }
+    }
+
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: move mode,
+        filter_name: "VP8L",
+        palette_order: "-",
+        color_type: 6u8,
+        bit_depth: 8u8,
+        palette_colors: 0u64,
+        used_auto_index: used_auto,
+        auto_index_note: move note,
+        quality: final_q,
+    }
+}
+
+/// Cross-convert any raster (PNG/GIF/JPEG/WebP) into perceptually-targeted JPEG.
+pub fn convert_to_jpeg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let img = decode_any_raster(input_bytes)?
+    let aggressive = options.auto_index && options.auto_index_cfg.max_global_rmse > 0.01
+    let (out, q_used, qr) = encode_jpeg_perceptual(img, aggressive)?
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: "->jpeg",
+        filter_name: "4:2:0-DCT",
+        palette_order: "-",
+        color_type: 2u8,
+        bit_depth: 8u8,
+        palette_colors: 0u64,
+        used_auto_index: true,
+        auto_index_note: "jpeg q=${q_used} (rmse=${qr.global_rmse})",
+        quality: qr,
+    }
+}
+
+/// Cross-convert any raster (JPEG/WebP) into an optimized PNG!
+pub fn convert_raster_to_png(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    let img = decode_any_raster(input_bytes)?
+    let raw_png = image.png_encode(img) catch {
+        _ => fail PngOptError.DecodeFailed { msg: "png_encode failed" }
+    }
+    let s = optimize_png(raw_png.view_of(), options)?
+    OptimizeSummary {
+        bytes: move s.bytes,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: s.lossless_bytes,
+        final_bytes: s.final_bytes,
+        mode: "->png",
+        filter_name: move s.filter_name,
+        palette_order: move s.palette_order,
+        color_type: s.color_type,
+        bit_depth: s.bit_depth,
+        palette_colors: s.palette_colors,
+        used_auto_index: s.used_auto_index,
+        auto_index_note: move s.auto_index_note,
+        quality: s.quality,
+    }
+}
+
+test "jpeg strip and webp lossless roundtrip" {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let px: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let p = (y * 16u64 + x) * 4u64
+            px[p] = (x * 16u64).to_u8()
+            px[p + 1u64] = (y * 16u64).to_u8()
+            px[p + 2u64] = 120u8
+            px[p + 3u64] = 255u8
+        }
+    }
+    let src = image.Image { w, h, pixels: move px }
+    let wp = image.webp_encode(src) catch { _ => { assert false; return } }
+    assert is_webp_bytes(wp.view_of())
+
+    let jp = image.jpeg.encode_420(src, 85u32) catch { _ => { assert false; return } }
+    assert is_jpeg_bytes(jp.view_of())
+    let stripped = strip_jpeg_metadata(jp.view_of(), true)
+    assert is_jpeg_bytes(stripped.view_of())
+}

@@ -1,0 +1,923 @@
+namespace skissa_png
+
+priv fn str_of_slice(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { _ => "" }
+}
+
+priv fn skip_xml_preamble(data: [u8]) -> u64 {
+    let pos: u64 = 0u64
+    let n = data.len()
+    // UTF-8 BOM
+    if n >= 3u64 && data[0u64] == 239u8 && data[1u64] == 187u8 && data[2u64] == 191u8 {
+        pos = 3u64
+    }
+    while pos < n {
+        while pos < n && (data[pos] == 32u8 || data[pos] == 9u8 || data[pos] == 10u8 || data[pos] == 13u8) {
+            pos += 1u64
+        }
+        if pos + 2u64 <= n && data[pos] == 60u8 && data[pos + 1u64] == 63u8 {
+            // <? ... ?>
+            pos += 2u64
+            while pos + 1u64 < n && !(data[pos] == 63u8 && data[pos + 1u64] == 62u8) {
+                pos += 1u64
+            }
+            if pos + 2u64 <= n { pos += 2u64 }
+            continue
+        }
+        if pos + 4u64 <= n && data[pos] == 60u8 && data[pos + 1u64] == 33u8 && data[pos + 2u64] == 45u8 && data[pos + 3u64] == 45u8 {
+            // <!-- ... -->
+            pos += 4u64
+            while pos + 2u64 < n && !(data[pos] == 45u8 && data[pos + 1u64] == 45u8 && data[pos + 2u64] == 62u8) {
+                pos += 1u64
+            }
+            if pos + 3u64 <= n { pos += 3u64 }
+            continue
+        }
+        if pos + 2u64 <= n && data[pos] == 60u8 && data[pos + 1u64] == 33u8 {
+            // <!DOCTYPE ...>
+            pos += 2u64
+            while pos < n && data[pos] != 62u8 {
+                pos += 1u64
+            }
+            if pos < n { pos += 1u64 }
+            continue
+        }
+        break
+    }
+    pos
+}
+
+/// Detect an SVG document (`<svg ...>`).
+pub fn is_svg_bytes(data: [u8]) -> bool {
+    let pos = skip_xml_preamble(data)
+    if pos + 4u64 > data.len() {
+        return false
+    }
+    let head = std.text.ascii_lower_str(str_of_slice(data[pos..pos + 4u64]))
+    head == "<svg"
+}
+
+/// Detect an Android Vector Drawable XML document (`<vector ...>` with Android schema/attrs).
+pub fn is_avd_bytes(data: [u8]) -> bool {
+    let pos = skip_xml_preamble(data)
+    if pos + 7u64 > data.len() {
+        return false
+    }
+    let head = std.text.ascii_lower_str(str_of_slice(data[pos..pos + 7u64]))
+    if head != "<vector" {
+        return false
+    }
+    let preview_end = if pos + 512u64 < data.len() { pos + 512u64 } else { data.len() }
+    let preview = str_of_slice(data[pos..preview_end])
+    preview.contains("android")
+}
+
+priv fn shorten_hex_color(raw: str, is_avd: bool) -> str {
+    let s = raw.trim()
+    if !s.starts_with("#") {
+        return s
+    }
+    let lo = std.text.ascii_lower_str(s)
+    if is_avd {
+        // Android uses #AARRGGBB or #RRGGBB: #ffRRGGBB -> #RRGGBB when opaque!
+        if lo.len() == 9u64 && lo.starts_with("#ff") {
+            let rgb = lo[3..9]
+            // Also check #rrggbb -> #rgb? Android supports #RGB, #ARGB, #RRGGBB, #AARRGGBB!
+            if rgb.byte(0u64) == rgb.byte(1u64)
+                && rgb.byte(2u64) == rgb.byte(3u64)
+                && rgb.byte(4u64) == rgb.byte(5u64)
+            {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(35u8)
+                b.push_byte(rgb.byte(0u64))
+                b.push_byte(rgb.byte(2u64))
+                b.push_byte(rgb.byte(4u64))
+                return b.to_str() catch { _ => "#$rgb" }
+            }
+            return "#$rgb"
+        }
+        return lo
+    }
+    // Standard SVG hex: #rrggbb -> #rgb when pairs match
+    if lo.len() == 7u64
+        && lo.byte(1u64) == lo.byte(2u64)
+        && lo.byte(3u64) == lo.byte(4u64)
+        && lo.byte(5u64) == lo.byte(6u64)
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(35u8)
+        b.push_byte(lo.byte(1u64))
+        b.push_byte(lo.byte(3u64))
+        b.push_byte(lo.byte(5u64))
+        return b.to_str() catch { _ => lo }
+    }
+    lo
+}
+
+priv fn try_parse_f64(s: str) -> Option<f64> {
+    let r = try std.num.parse_f64(s)
+    r.ok()
+}
+
+priv fn compact_num_attr(raw: str, decimals: u8) -> str {
+    let s = raw.trim()
+    // Preserve unit suffixes (px, dp, em, %) — strip `px` in SVG!
+    if s.ends_with("dp") || s.ends_with("dip") || s.ends_with("sp") || s.ends_with("%") || s.ends_with("em") {
+        let suf_len: u64 = if s.ends_with("dip") { 3u64 } else if s.ends_with("%") { 1u64 } else { 2u64 }
+        let num_part = s[0..s.len() - suf_len]
+        let suf = s[s.len() - suf_len..s.len()]
+        if try_parse_f64(num_part) is .Some(v) {
+            return "${format_compact_num(v, decimals)}${suf}"
+        }
+        return s
+    }
+    if s.ends_with("px") {
+        let num_part = s[0..s.len() - 2u64]
+        if try_parse_f64(num_part) is .Some(v) {
+            return format_compact_num(v, decimals)
+        }
+        return s
+    }
+    if try_parse_f64(s) is .Some(v) {
+        return format_compact_num(v, decimals)
+    }
+    s
+}
+
+priv fn compact_num_list_attr(raw: str, decimals: u8) -> str {
+    let parts = raw.replace(",", " ").split(" ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        if try_parse_f64(p) is .Some(v) {
+            out.push(format_compact_num(v, decimals))
+        } else {
+            out.push(p)
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn compact_inline_style(raw: str) -> str {
+    let decls = raw.split(";")
+    let kept: Vec<str> = []
+    for i in 0..decls.len() {
+        let d = decls[i].trim()
+        if d.is_empty() { continue }
+        let found = try d.find(":")
+        if found is .Ok(colon) {
+            let k = d[0..colon].trim()
+            let v = shorten_hex_color(d[colon + 1u64..d.len()].trim(), false)
+            if k == "opacity" && (v == "1" || v == "1.0") { continue }
+            if k == "fill-opacity" && (v == "1" || v == "1.0") { continue }
+            if k == "stroke-opacity" && (v == "1" || v == "1.0") { continue }
+            kept.push("${k}:${v}")
+        } else {
+            kept.push(d)
+        }
+    }
+    std.text.join(kept, ";")
+}
+
+priv fn is_editor_junk_tag(qname: str) -> bool {
+    qname == "metadata"
+        || qname.starts_with("sodipodi:")
+        || qname.starts_with("inkscape:")
+        || qname.starts_with("sketch:")
+}
+
+priv fn is_svg_junk_attr(name: str, val: str) -> bool {
+    if name.starts_with("xmlns:inkscape")
+        || name.starts_with("xmlns:sodipodi")
+        || name.starts_with("xmlns:sketch")
+        || name.starts_with("xmlns:dc")
+        || name.starts_with("xmlns:cc")
+        || name.starts_with("xmlns:rdf")
+        || name.starts_with("inkscape:")
+        || name.starts_with("sodipodi:")
+        || name.starts_with("sketch:")
+        || name == "xml:space"
+        || name == "enable-background"
+        || (name == "version" && val == "1.1")
+    {
+        return true
+    }
+    // Redundant SVG defaults
+    if (name == "opacity" || name == "fill-opacity" || name == "stroke-opacity") && (val == "1" || val == "1.0") {
+        return true
+    }
+    if name == "fill-rule" && val == "nonzero" { return true }
+    if name == "stroke-linecap" && val == "butt" { return true }
+    if name == "stroke-linejoin" && val == "miter" { return true }
+    if name == "stroke-miterlimit" && val == "4" { return true }
+    false
+}
+
+priv fn is_avd_default_attr(name: str, val: str) -> bool {
+    let v = val.trim()
+    if (name == "android:alpha" || name == "android:fillAlpha" || name == "android:strokeAlpha") && (v == "1" || v == "1.0" || v == "1.00") {
+        return true
+    }
+    if (name == "android:rotation" || name == "android:translateX" || name == "android:translateY" || name == "android:pivotX" || name == "android:pivotY" || name == "android:trimPathStart" || name == "android:trimPathOffset") && (v == "0" || v == "0.0") {
+        return true
+    }
+    if (name == "android:scaleX" || name == "android:scaleY" || name == "android:trimPathEnd") && (v == "1" || v == "1.0") {
+        return true
+    }
+    if name == "android:fillType" && v == "nonZero" { return true }
+    if name == "android:strokeLineCap" && v == "butt" { return true }
+    if name == "android:strokeLineJoin" && v == "miter" { return true }
+    if name == "android:strokeMiterLimit" && (v == "4" || v == "4.0") { return true }
+    false
+}
+
+priv fn is_numeric_svg_attr(name: str) -> bool {
+    name == "x" || name == "y" || name == "width" || name == "height"
+        || name == "cx" || name == "cy" || name == "r" || name == "rx" || name == "ry"
+        || name == "x1" || name == "y1" || name == "x2" || name == "y2"
+        || name == "stroke-width" || name == "opacity" || name == "fill-opacity"
+        || name == "stroke-opacity" || name == "offset"
+}
+
+priv fn is_numeric_avd_attr(name: str) -> bool {
+    name == "android:viewportWidth" || name == "android:viewportHeight"
+        || name == "android:width" || name == "android:height"
+        || name == "android:strokeWidth" || name == "android:fillAlpha"
+        || name == "android:strokeAlpha" || name == "android:alpha"
+        || name == "android:rotation" || name == "android:pivotX" || name == "android:pivotY"
+        || name == "android:scaleX" || name == "android:scaleY"
+        || name == "android:translateX" || name == "android:translateY"
+        || name == "android:trimPathStart" || name == "android:trimPathEnd" || name == "android:trimPathOffset"
+}
+
+priv fn is_color_attr(name: str) -> bool {
+    name == "fill" || name == "stroke" || name == "stop-color" || name == "color"
+        || name == "android:fillColor" || name == "android:strokeColor"
+        || name == "android:tint" || name == "android:startColor" || name == "android:endColor"
+}
+
+priv fn is_preserve_text_tag(tag: str) -> bool {
+    tag == "text" || tag == "tspan" || tag == "style" || tag == "script"
+}
+
+/// Optimize an SVG or Android Vector Drawable XML stream cleanly using Blood's `xml.Scanner`.
+priv fn optimize_xml_vector(input: [u8], is_avd: bool, decimals: u8) -> Vec<u8> fails { PngOptError } {
+    let sc = xml.Scanner.new()
+    sc.push(input)
+    sc.finish()
+
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let skip_depth: u64 = 0u64
+    let preserve_depth: u64 = 0u64
+
+    while true {
+        let step = sc.next() catch {
+            _ => fail PngOptError.DecodeFailed { msg: "malformed XML in vector file" }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .Comment | .Pi | .Declaration => {
+                        // Strip XML declaration, DOCTYPE, and all comments!
+                    }
+                    .Text => {
+                        if skip_depth > 0u64 { continue }
+                        let raw_txt = str_of_slice(token.content(buf))
+                        if preserve_depth > 0u64 {
+                            // Inside <style>/<text>/<script>: keep text, minify simple whitespace inside <style>
+                            out.push_str(raw_txt)
+                        } else {
+                            let trimmed = raw_txt.trim()
+                            if !trimmed.is_empty() {
+                                xml.escape_text(mut out, xml.decode(token.content(buf)))
+                            }
+                        }
+                    }
+                    .Cdata => {
+                        if skip_depth > 0u64 { continue }
+                        out.push_str("<![CDATA[")
+                        out.push_bytes(token.content(buf))
+                        out.push_str("]]>")
+                    }
+                    .StartTag | .EmptyTag => {
+                        let qname = str_of_slice(token.qualified(buf))
+                        let is_empty = token.kind == .EmptyTag
+                        if skip_depth > 0u64 {
+                            if !is_empty { skip_depth += 1u64 }
+                            continue
+                        }
+                        if !is_avd && is_editor_junk_tag(qname) {
+                            if !is_empty { skip_depth = 1u64 }
+                            continue
+                        }
+                        if !is_empty && is_preserve_text_tag(qname) {
+                            preserve_depth += 1u64
+                        }
+
+                        out.push_byte(60u8) // '<'
+                        out.push_str(qname)
+
+                        let attrs = token.attrs(buf)
+                        while true {
+                            let .Some(a) = attrs.next(buf) else { break }
+                            let aname = str_of_slice(a.qualified(buf))
+                            let aval = a.value(buf)
+
+                            if is_avd {
+                                if is_avd_default_attr(aname, aval) { continue }
+                            } else {
+                                if is_svg_junk_attr(aname, aval) { continue }
+                            }
+
+                            let clean_v = if aname == "d" {
+                                optimize_svg_path(aval, decimals, false)
+                            } else if aname == "android:pathData" {
+                                optimize_svg_path(aval, decimals, true)
+                            } else if aname == "style" {
+                                compact_inline_style(aval)
+                            } else if aname == "viewBox" || aname == "points" {
+                                compact_num_list_attr(aval, decimals)
+                            } else if is_color_attr(aname) {
+                                shorten_hex_color(aval, is_avd)
+                            } else if is_avd && is_numeric_avd_attr(aname) {
+                                compact_num_attr(aval, decimals)
+                            } else if !is_avd && is_numeric_svg_attr(aname) {
+                                compact_num_attr(aval, decimals)
+                            } else {
+                                aval.trim()
+                            }
+
+                            if aname == "style" && clean_v.is_empty() { continue }
+                            out.push_byte(32u8)
+                            out.push_str(aname)
+                            out.push_str("=\"")
+                            xml.escape_attr(mut out, clean_v)
+                            out.push_byte(34u8)
+                        }
+
+                        if is_empty {
+                            out.push_str("/>")
+                        } else {
+                            out.push_byte(62u8)
+                        }
+                    }
+                    .EndTag => {
+                        let qname = str_of_slice(token.qualified(buf))
+                        if skip_depth > 0u64 {
+                            skip_depth -= 1u64
+                            continue
+                        }
+                        if preserve_depth > 0u64 && is_preserve_text_tag(qname) {
+                            preserve_depth -= 1u64
+                        }
+                        out.push_str("</")
+                        out.push_str(qname)
+                        out.push_byte(62u8)
+                    }
+                }
+            }
+        }
+    }
+
+    let res = std.bytes.Bytes.into_vec(move out)
+    if res.len() < input.len() { res } else { input.to_vec() }
+}
+
+pub fn optimize_svg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let decimals: u8 = if options.auto_index {
+        if options.auto_index_cfg.max_global_rmse > 0.01 { 1u8 } else { 2u8 }
+    } else {
+        3u8
+    }
+    let out = optimize_xml_vector(input_bytes, false, decimals)?
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: if flen < input_bytes.len() { "svg-opt" } else { "unchanged" },
+        filter_name: "path+xml",
+        palette_order: "${decimals}dp",
+        color_type: 0u8,
+        bit_depth: 0u8,
+        palette_colors: 0u64,
+        used_auto_index: options.auto_index,
+        auto_index_note: "svg precision=${decimals}dp",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+pub fn optimize_avd(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let decimals: u8 = if options.auto_index {
+        if options.auto_index_cfg.max_global_rmse > 0.01 { 1u8 } else { 2u8 }
+    } else {
+        3u8
+    }
+    let out = optimize_xml_vector(input_bytes, true, decimals)?
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: if flen < input_bytes.len() { "avd-opt" } else { "unchanged" },
+        filter_name: "pathData+xml",
+        palette_order: "${decimals}dp",
+        color_type: 0u8,
+        bit_depth: 0u8,
+        palette_colors: 0u64,
+        used_auto_index: options.auto_index,
+        auto_index_note: "android vector precision=${decimals}dp",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+// =========================================================================
+// Bidirectional Cross-Conversion: SVG <-> Android Vector Drawable (AVD)!
+// =========================================================================
+
+priv fn parse_opt_f64(s: str, fallback: f64) -> f64 {
+    let clean = s.trim()
+    if clean.ends_with("px") || clean.ends_with("dp") {
+        return std.num.parse_f64(clean[0..clean.len() - 2u64]) catch { _ => fallback }
+    }
+    std.num.parse_f64(clean) catch { _ => fallback }
+}
+
+priv fn svg_color_to_avd(c: str) -> Option<str> {
+    let lo = std.text.ascii_lower_str(c.trim())
+    if lo.is_empty() || lo == "none" || lo == "transparent" {
+        return .None
+    }
+    if lo == "black" { return .Some("#000000") }
+    if lo == "white" { return .Some("#FFFFFF") }
+    if lo == "red" { return .Some("#FF0000") }
+    if lo == "green" { return .Some("#008000") }
+    if lo == "blue" { return .Some("#0000FF") }
+    if lo == "currentcolor" { return .Some("#000000") }
+    if lo.starts_with("#") {
+        if lo.len() == 4u64 {
+            // Expand #rgb -> #rrggbb for max Android compatibility
+            let b = std.bytes.Bytes.new()
+            b.push_byte(35u8)
+            b.push_byte(lo.byte(1u64)); b.push_byte(lo.byte(1u64))
+            b.push_byte(lo.byte(2u64)); b.push_byte(lo.byte(2u64))
+            b.push_byte(lo.byte(3u64)); b.push_byte(lo.byte(3u64))
+            return .Some(b.to_str() catch { _ => lo })
+        }
+        return .Some(lo)
+    }
+    .None
+}
+
+priv fn rect_to_path(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, dec: u8) -> str {
+    let r_x = if rx > w / 2.0 { w / 2.0 } else if rx < 0.0 { 0.0 } else { rx }
+    let r_y = if ry > h / 2.0 { h / 2.0 } else if ry < 0.0 { 0.0 } else { ry }
+    if r_x == 0.0 || r_y == 0.0 {
+        let sx = format_compact_num(x, dec)
+        let sy = format_compact_num(y, dec)
+        let sw = format_compact_num(w, dec)
+        let sh = format_compact_num(h, dec)
+        return "M${sx} ${sy}h${sw}v${sh}h-${sw}Z"
+    }
+    let sx = format_compact_num(x + r_x, dec)
+    let sy = format_compact_num(y, dec)
+    let hw = format_compact_num(w - 2.0 * r_x, dec)
+    let hh = format_compact_num(h - 2.0 * r_y, dec)
+    let srx = format_compact_num(r_x, dec)
+    let sry = format_compact_num(r_y, dec)
+    "M${sx} ${sy}h${hw}a${srx} ${sry} 0 0 1 ${srx} ${sry}v${hh}a${srx} ${sry} 0 0 1 -${srx} ${sry}h-${hw}a${srx} ${sry} 0 0 1 -${srx} -${sry}v-${hh}a${srx} ${sry} 0 0 1 ${srx} -${sry}Z"
+}
+
+priv fn ellipse_to_path(cx: f64, cy: f64, rx: f64, ry: f64, dec: u8) -> str {
+    let x0 = format_compact_num(cx - rx, dec)
+    let y0 = format_compact_num(cy, dec)
+    let srx = format_compact_num(rx, dec)
+    let sry = format_compact_num(ry, dec)
+    let d2 = format_compact_num(2.0 * rx, dec)
+    "M${x0} ${y0}a${srx} ${sry} 0 1 0 ${d2} 0a${srx} ${sry} 0 1 0 -${d2} 0Z"
+}
+
+priv fn poly_to_path(points: str, close: bool, dec: u8) -> str {
+    let parts = points.replace(",", " ").split(" ")
+    let nums: Vec<f64> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            if try_parse_f64(p) is .Some(v) {
+                nums.push(v)
+            }
+        }
+    }
+    if nums.len() < 4u64 {
+        return ""
+    }
+    let d = "M${format_compact_num(nums[0u64], dec)} ${format_compact_num(nums[1u64], dec)}"
+    let idx: u64 = 2u64
+    while idx + 1u64 < nums.len() {
+        d.push("L${format_compact_num(nums[idx], dec)} ${format_compact_num(nums[idx + 1u64], dec)}")
+        idx += 2u64
+    }
+    if close { d.push("Z") }
+    optimize_svg_path(d, dec, true)
+}
+
+/// Convert an SVG into a clean Android Vector Drawable (`<vector xmlns:android="...">`).
+pub fn convert_svg_to_avd(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let dec: u8 = if options.auto_index { 2u8 } else { 3u8 }
+    let sc = xml.Scanner.new()
+    sc.push(input_bytes)
+    sc.finish()
+
+    let vw: f64 = 24.0
+    let vh: f64 = 24.0
+    let out_body = std.bytes.Bytes.with_capacity(input_bytes.len())
+    let skip_depth: u64 = 0u64
+    let open_groups: u64 = 0u64
+
+    while true {
+        let step = sc.next() catch {
+            _ => fail PngOptError.DecodeFailed { msg: "malformed SVG for AVD conversion" }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let name = str_of_slice(token.local(buf))
+                        let is_empty = token.kind == .EmptyTag
+                        if skip_depth > 0u64 {
+                            if !is_empty { skip_depth += 1u64 }
+                            continue
+                        }
+                        if name == "defs" || name == "metadata" || name == "style" || name == "title" || name == "desc" {
+                            if !is_empty { skip_depth = 1u64 }
+                            continue
+                        }
+                        if name == "svg" {
+                            if token.attr(buf, "viewBox") is .Some(vb) {
+                                let parts = vb.value(buf).replace(",", " ").split(" ")
+                                let nums: Vec<f64> = []
+                                for i in 0..parts.len() {
+                                    let p = parts[i].trim()
+                                    if !p.is_empty() {
+                                        if try_parse_f64(p) is .Some(v) { nums.push(v) }
+                                    }
+                                }
+                                if nums.len() >= 4u64 {
+                                    vw = nums[2u64]
+                                    vh = nums[3u64]
+                                }
+                            } else {
+                                if token.attr(buf, "width") is .Some(wa) { vw = parse_opt_f64(wa.value(buf), 24.0) }
+                                if token.attr(buf, "height") is .Some(ha) { vh = parse_opt_f64(ha.value(buf), 24.0) }
+                            }
+                            continue
+                        }
+                        if name == "g" && !is_empty {
+                            out_body.push_str("  <group>\n")
+                            open_groups += 1u64
+                            continue
+                        }
+
+                        // Convert SVG shape elements to Android <path>
+                        let path_d: str = if name == "path" {
+                            if token.attr(buf, "d") is .Some(da) {
+                                optimize_svg_path(da.value(buf), dec, true)
+                            } else { "" }
+                        } else if name == "rect" {
+                            let rx = if token.attr(buf, "x") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let ry = if token.attr(buf, "y") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rw = if token.attr(buf, "width") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rh = if token.attr(buf, "height") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rrx = if token.attr(buf, "rx") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rry = if token.attr(buf, "ry") is .Some(a) { parse_opt_f64(a.value(buf), rrx) } else { rrx }
+                            if rw > 0.0 && rh > 0.0 { rect_to_path(rx, ry, rw, rh, rrx, rry, dec) } else { "" }
+                        } else if name == "circle" {
+                            let cx = if token.attr(buf, "cx") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let cy = if token.attr(buf, "cy") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let r = if token.attr(buf, "r") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            if r > 0.0 { ellipse_to_path(cx, cy, r, r, dec) } else { "" }
+                        } else if name == "ellipse" {
+                            let cx = if token.attr(buf, "cx") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let cy = if token.attr(buf, "cy") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rx = if token.attr(buf, "rx") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let ry = if token.attr(buf, "ry") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            if rx > 0.0 && ry > 0.0 { ellipse_to_path(cx, cy, rx, ry, dec) } else { "" }
+                        } else if name == "line" {
+                            let x1 = if token.attr(buf, "x1") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let y1 = if token.attr(buf, "y1") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let x2 = if token.attr(buf, "x2") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let y2 = if token.attr(buf, "y2") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            optimize_svg_path("M${format_compact_num(x1, dec)} ${format_compact_num(y1, dec)}L${format_compact_num(x2, dec)} ${format_compact_num(y2, dec)}", dec, true)
+                        } else if name == "polygon" || name == "polyline" {
+                            if token.attr(buf, "points") is .Some(a) {
+                                poly_to_path(a.value(buf), name == "polygon", dec)
+                            } else { "" }
+                        } else {
+                            ""
+                        }
+
+                        if !path_d.is_empty() {
+                            out_body.push_str("  <path android:pathData=\"")
+                            xml.escape_attr(mut out_body, path_d)
+                            out_body.push_byte(34u8)
+
+                            // Fill
+                            let fill_raw = if token.attr(buf, "fill") is .Some(a) { a.value(buf) } else { "#000000" }
+                            if svg_color_to_avd(fill_raw) is .Some(fc) {
+                                out_body.push_str(" android:fillColor=\"")
+                                out_body.push_str(fc)
+                                out_body.push_byte(34u8)
+                            }
+                            if token.attr(buf, "fill-opacity") is .Some(a) {
+                                let v = compact_num_attr(a.value(buf), dec)
+                                if v != "1" { out_body.push_str(" android:fillAlpha=\"${v}\"") }
+                            }
+                            if token.attr(buf, "fill-rule") is .Some(a) {
+                                if a.value(buf).trim() == "evenodd" {
+                                    out_body.push_str(" android:fillType=\"evenOdd\"")
+                                }
+                            }
+                            // Stroke
+                            if token.attr(buf, "stroke") is .Some(a) {
+                                if svg_color_to_avd(a.value(buf)) is .Some(sc_col) {
+                                    out_body.push_str(" android:strokeColor=\"${sc_col}\"")
+                                    let sw = if token.attr(buf, "stroke-width") is .Some(wa) {
+                                        compact_num_attr(wa.value(buf), dec)
+                                    } else { "1" }
+                                    out_body.push_str(" android:strokeWidth=\"${sw}\"")
+                                }
+                            }
+                            if token.attr(buf, "stroke-linecap") is .Some(a) {
+                                let lc = a.value(buf).trim()
+                                if lc == "round" || lc == "square" {
+                                    out_body.push_str(" android:strokeLineCap=\"${lc}\"")
+                                }
+                            }
+                            if token.attr(buf, "stroke-linejoin") is .Some(a) {
+                                let lj = a.value(buf).trim()
+                                if lj == "round" || lj == "bevel" {
+                                    out_body.push_str(" android:strokeLineJoin=\"${lj}\"")
+                                }
+                            }
+                            out_body.push_str("/>\n")
+                        }
+                    }
+                    .EndTag => {
+                        let name = str_of_slice(token.local(buf))
+                        if skip_depth > 0u64 {
+                            skip_depth -= 1u64
+                            continue
+                        }
+                        if name == "g" && open_groups > 0u64 {
+                            out_body.push_str("  </group>\n")
+                            open_groups -= 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let sw = format_compact_num(vw, dec)
+    let sh = format_compact_num(vh, dec)
+    let doc = std.bytes.Bytes.with_capacity(out_body.len() + 192u64)
+    doc.push_str("<vector xmlns:android=\"http://schemas.android.com/apk/res/android\" android:width=\"${sw}dp\" android:height=\"${sh}dp\" android:viewportWidth=\"${sw}\" android:viewportHeight=\"${sh}\">\n")
+    doc.push_bytes(out_body.view_of())
+    doc.push_str("</vector>\n")
+    let out = std.bytes.Bytes.into_vec(move doc)
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: "svg->avd",
+        filter_name: "vector",
+        palette_order: "${decimals_str(dec)}",
+        color_type: 0u8,
+        bit_depth: 0u8,
+        palette_colors: 0u64,
+        used_auto_index: false,
+        auto_index_note: "converted SVG to Android Vector Drawable (${sw}x${sh})",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+priv fn decimals_str(d: u8) -> str { "${d}dp" }
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else { 0u8 }
+}
+
+/// Convert Android color `#AARRGGBB` or `#RRGGBB` into `(svg_color, optional_alpha)`.
+priv fn avd_color_to_svg(raw: str) -> (str, Option<f64>) {
+    let s = raw.trim()
+    if s.starts_with("#") && s.len() == 9u64 {
+        let a_byte = (hex_nibble(s.byte(1u64)) << 4u8) | hex_nibble(s.byte(2u64))
+        let rgb = "#${s[3..9]}"
+        let short_rgb = shorten_hex_color(rgb, false)
+        if a_byte == 255u8 {
+            return (short_rgb, .None)
+        }
+        return (short_rgb, .Some(a_byte.to_f64() / 255.0))
+    }
+    (shorten_hex_color(s, false), .None)
+}
+
+/// Convert an Android Vector Drawable (`<vector>`) into standard `<svg>` (also used for live preview!).
+pub fn convert_avd_to_svg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSummary fails { PngOptError } {
+    let dec: u8 = if options.auto_index { 2u8 } else { 3u8 }
+    let sc = xml.Scanner.new()
+    sc.push(input_bytes)
+    sc.finish()
+
+    let vw: str = "24"
+    let vh: str = "24"
+    let body = std.bytes.Bytes.with_capacity(input_bytes.len())
+
+    while true {
+        let step = sc.next() catch {
+            _ => fail PngOptError.DecodeFailed { msg: "malformed AVD XML" }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let name = str_of_slice(token.local(buf))
+                        let is_empty = token.kind == .EmptyTag
+                        if name == "vector" {
+                            if token.attr_qualified(buf, "android:viewportWidth") is .Some(a) {
+                                vw = compact_num_attr(a.value(buf), dec)
+                            }
+                            if token.attr_qualified(buf, "android:viewportHeight") is .Some(a) {
+                                vh = compact_num_attr(a.value(buf), dec)
+                            }
+                        } else if name == "group" {
+                            // Build SVG transform from Android pivot/translate/rotate/scale
+                            let tx = if token.attr_qualified(buf, "android:translateX") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let ty = if token.attr_qualified(buf, "android:translateY") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let rot = if token.attr_qualified(buf, "android:rotation") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let px = if token.attr_qualified(buf, "android:pivotX") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let py = if token.attr_qualified(buf, "android:pivotY") is .Some(a) { parse_opt_f64(a.value(buf), 0.0) } else { 0.0 }
+                            let sx = if token.attr_qualified(buf, "android:scaleX") is .Some(a) { parse_opt_f64(a.value(buf), 1.0) } else { 1.0 }
+                            let sy = if token.attr_qualified(buf, "android:scaleY") is .Some(a) { parse_opt_f64(a.value(buf), 1.0) } else { 1.0 }
+
+                            let tf: Vec<str> = []
+                            if tx != 0.0 || ty != 0.0 {
+                                tf.push("translate(${format_compact_num(tx, dec)} ${format_compact_num(ty, dec)})")
+                            }
+                            if rot != 0.0 {
+                                if px != 0.0 || py != 0.0 {
+                                    tf.push("rotate(${format_compact_num(rot, dec)} ${format_compact_num(px, dec)} ${format_compact_num(py, dec)})")
+                                } else {
+                                    tf.push("rotate(${format_compact_num(rot, dec)})")
+                                }
+                            }
+                            if sx != 1.0 || sy != 1.0 {
+                                if px != 0.0 || py != 0.0 {
+                                    tf.push("translate(${format_compact_num(px, dec)} ${format_compact_num(py, dec)}) scale(${format_compact_num(sx, dec)} ${format_compact_num(sy, dec)}) translate(${format_compact_num(-px, dec)} ${format_compact_num(-py, dec)})")
+                                } else {
+                                    tf.push("scale(${format_compact_num(sx, dec)} ${format_compact_num(sy, dec)})")
+                                }
+                            }
+                            body.push_str("<g")
+                            if tf.len() > 0u64 {
+                                body.push_str(" transform=\"")
+                                body.push_str(std.text.join(tf, " "))
+                                body.push_byte(34u8)
+                            }
+                            if is_empty { body.push_str("/>") } else { body.push_byte(62u8) }
+                        } else if name == "path" {
+                            if token.attr_qualified(buf, "android:pathData") is .Some(pd) {
+                                let d = optimize_svg_path(pd.value(buf), dec, false)
+                                body.push_str("<path d=\"")
+                                xml.escape_attr(mut body, d)
+                                body.push_byte(34u8)
+
+                                let has_fill = false
+                                if token.attr_qualified(buf, "android:fillColor") is .Some(fc) {
+                                    let (scol, salpha) = avd_color_to_svg(fc.value(buf))
+                                    body.push_str(" fill=\"${scol}\"")
+                                    has_fill = true
+                                    let fa = if token.attr_qualified(buf, "android:fillAlpha") is .Some(a) {
+                                        parse_opt_f64(a.value(buf), 1.0)
+                                    } else { 1.0 }
+                                    let comb = match salpha { .Some(aa) => fa * aa, .None => fa }
+                                    if comb < 0.999 {
+                                        body.push_str(" fill-opacity=\"${format_compact_num(comb, 3u8)}\"")
+                                    }
+                                }
+                                if !has_fill {
+                                    body.push_str(" fill=\"none\"")
+                                }
+                                if token.attr_qualified(buf, "android:fillType") is .Some(ft) {
+                                    if std.text.ascii_lower_str(ft.value(buf).trim()) == "evenodd" {
+                                        body.push_str(" fill-rule=\"evenodd\"")
+                                    }
+                                }
+                                if token.attr_qualified(buf, "android:strokeColor") is .Some(sc_a) {
+                                    let (scol, salpha) = avd_color_to_svg(sc_a.value(buf))
+                                    body.push_str(" stroke=\"${scol}\"")
+                                    if token.attr_qualified(buf, "android:strokeWidth") is .Some(sw) {
+                                        body.push_str(" stroke-width=\"${compact_num_attr(sw.value(buf), dec)}\"")
+                                    }
+                                    let sa = if token.attr_qualified(buf, "android:strokeAlpha") is .Some(a) {
+                                        parse_opt_f64(a.value(buf), 1.0)
+                                    } else { 1.0 }
+                                    let comb = match salpha { .Some(aa) => sa * aa, .None => sa }
+                                    if comb < 0.999 {
+                                        body.push_str(" stroke-opacity=\"${format_compact_num(comb, 3u8)}\"")
+                                    }
+                                }
+                                if token.attr_qualified(buf, "android:strokeLineCap") is .Some(lc) {
+                                    let v = lc.value(buf).trim()
+                                    if v == "round" || v == "square" { body.push_str(" stroke-linecap=\"${v}\"") }
+                                }
+                                if token.attr_qualified(buf, "android:strokeLineJoin") is .Some(lj) {
+                                    let v = lj.value(buf).trim()
+                                    if v == "round" || v == "bevel" { body.push_str(" stroke-linejoin=\"${v}\"") }
+                                }
+                                body.push_str("/>")
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        let name = str_of_slice(token.local(buf))
+                        if name == "group" {
+                            body.push_str("</g>")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let doc = std.bytes.Bytes.with_capacity(body.len() + 96u64)
+    doc.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${vw} ${vh}\" width=\"${vw}\" height=\"${vh}\">")
+    doc.push_bytes(body.view_of())
+    doc.push_str("</svg>")
+    let out = std.bytes.Bytes.into_vec(move doc)
+    let flen = out.len()
+    OptimizeSummary {
+        bytes: move out,
+        orig_bytes: input_bytes.len(),
+        lossless_bytes: flen,
+        final_bytes: flen,
+        mode: "avd->svg",
+        filter_name: "vector",
+        palette_order: "${dec}dp",
+        color_type: 0u8,
+        bit_depth: 0u8,
+        palette_colors: 0u64,
+        used_auto_index: false,
+        auto_index_note: "converted AVD to SVG (${vw}x${vh})",
+        quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+    }
+}
+
+test "svg and avd optimizer + roundtrip conversion" {
+    let raw_svg = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- generated by Inkscape -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" version="1.1" viewBox="0 0 24.000 24.000" width="24px" height="24px">
+  <metadata><rdf>editor bloat</rdf></metadata>
+  <path d="M 4.000 12.000 L 20.000 12.000 L 20.000 14.000 L 4.000 14.000 Z" fill="#ffffff" opacity="1.0" fill-rule="nonzero"/>
+</svg>
+"""
+    let svg_bytes = std.bytes.of_str(raw_svg)
+    assert is_svg_bytes(svg_bytes.view_of())
+    assert !is_avd_bytes(svg_bytes.view_of())
+
+    let opts = default_options()
+    let opt = optimize_svg(svg_bytes.view_of(), opts) catch {
+        _ => { assert false; return }
+    }
+    assert opt.final_bytes < svg_bytes.len()
+    let opt_str = std.text.from_utf8_slice(opt.bytes.view_of()) catch { _ => "" }
+    assert !opt_str.contains("Inkscape")
+    assert !opt_str.contains("metadata")
+    assert opt_str.contains("fill=\"#fff\"")
+
+    let avd = convert_svg_to_avd(opt.bytes.view_of(), opts) catch {
+        _ => { assert false; return }
+    }
+    assert is_avd_bytes(avd.bytes.view_of())
+    let back_svg = convert_avd_to_svg(avd.bytes.view_of(), opts) catch {
+        _ => { assert false; return }
+    }
+    assert is_svg_bytes(back_svg.bytes.view_of())
+}

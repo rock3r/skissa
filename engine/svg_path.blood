@@ -1,0 +1,561 @@
+namespace skissa_png
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_cmd_letter(b: u8) -> bool {
+    b == 77u8 || b == 109u8 // M m
+        || b == 76u8 || b == 108u8 // L l
+        || b == 72u8 || b == 104u8 // H h
+        || b == 86u8 || b == 118u8 // V v
+        || b == 67u8 || b == 99u8 // C c
+        || b == 83u8 || b == 115u8 // S s
+        || b == 81u8 || b == 113u8 // Q q
+        || b == 84u8 || b == 116u8 // T t
+        || b == 65u8 || b == 97u8 // A a
+        || b == 90u8 || b == 122u8 // Z z
+}
+
+priv fn pow10_f64(decimals: u8) -> f64 {
+    if decimals == 0u8 {
+        1.0
+    } else if decimals == 1u8 {
+        10.0
+    } else if decimals == 2u8 {
+        100.0
+    } else if decimals == 3u8 {
+        1000.0
+    } else {
+        10000.0
+    }
+}
+
+/// Format a floating-point coordinate compactly with `decimals` max decimal places:
+/// - rounds cleanly, eliminates `-0`
+/// - drops trailing decimal zeros (`12.00` -> `12`, `1.50` -> `1.5`)
+/// - drops leading zero before decimal (`0.5` -> `.5`, `-0.25` -> `-.25`)
+pub fn format_compact_num(val: f64, decimals: u8) -> str {
+    let scale = pow10_f64(decimals)
+    let scaled_f = val * scale
+    let rounded: i64 = if scaled_f >= 0.0 {
+        (scaled_f + 0.5).to_i64()
+    } else {
+        (scaled_f - 0.5).to_i64()
+    }
+    if rounded == 0i64 {
+        return "0"
+    }
+    let neg = rounded < 0i64
+    let abs_v: u64 = if neg { (-rounded).to_u64() } else { rounded.to_u64() }
+    let scale_u = scale.to_u64()
+    let int_part = abs_v / scale_u
+    let frac_part = abs_v % scale_u
+
+    let out: str = if neg { "-" } else { "" }
+    if frac_part == 0u64 {
+        out.push("${int_part}")
+        return out
+    }
+
+    // Format fractional digits with leading zeros up to `decimals`, then trim trailing zeros
+    let digits: Vec<u8> = Vec.filled(decimals.to_u64(), 48u8)
+    let tmp = frac_part
+    let idx = decimals.to_u64()
+    while idx > 0u64 {
+        idx -= 1u64
+        digits[idx] = (48u64 + (tmp % 10u64)).to_u8()
+        tmp /= 10u64
+    }
+    let end = digits.len()
+    while end > 0u64 && digits[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    if int_part > 0u64 {
+        out.push("${int_part}")
+    }
+    out.push(".")
+    for i in 0..end {
+        let ch = std.bytes.Bytes.new()
+        ch.push_byte(digits[i])
+        let s = ch.to_str() catch { _ => "" }
+        out.push(s)
+    }
+    out
+}
+
+priv fn skip_sep(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && (is_ascii_ws(bytes[pos]) || bytes[pos] == 44u8) {
+        pos += 1u64
+    }
+}
+
+priv fn parse_flag(bytes: [u8], mut pos: u64) -> Option<f64> {
+    skip_sep(bytes, mut pos)
+    if pos < bytes.len() && (bytes[pos] == 48u8 || bytes[pos] == 49u8) {
+        let v = if bytes[pos] == 49u8 { 1.0 } else { 0.0 }
+        pos += 1u64
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn parse_number(bytes: [u8], mut pos: u64) -> Option<f64> {
+    skip_sep(bytes, mut pos)
+    let n = bytes.len()
+    if pos >= n {
+        return .None
+    }
+    let start = pos
+    if bytes[pos] == 43u8 || bytes[pos] == 45u8 {
+        pos += 1u64
+    }
+    let saw_digit = false
+    while pos < n && is_digit(bytes[pos]) {
+        saw_digit = true
+        pos += 1u64
+    }
+    if pos < n && bytes[pos] == 46u8 {
+        pos += 1u64
+        while pos < n && is_digit(bytes[pos]) {
+            saw_digit = true
+            pos += 1u64
+        }
+    }
+    if !saw_digit {
+        pos = start
+        return .None
+    }
+    if pos < n && (bytes[pos] == 101u8 || bytes[pos] == 69u8) {
+        let exp_mark = pos
+        pos += 1u64
+        if pos < n && (bytes[pos] == 43u8 || bytes[pos] == 45u8) {
+            pos += 1u64
+        }
+        let exp_digits = false
+        while pos < n && is_digit(bytes[pos]) {
+            exp_digits = true
+            pos += 1u64
+        }
+        if !exp_digits {
+            pos = exp_mark
+        }
+    }
+    let slice_s = std.text.from_utf8_slice(bytes[start..pos]) catch { _ => return .None }
+    let parsed = std.num.parse_f64(slice_s) catch { _ => return .None }
+    .Some(parsed)
+}
+
+/// Append a number token onto an SVG/AVD path string with minimal valid separation.
+priv fn append_num_token(mut out: str, tok: str, prev_had_dot: bool, force_space: bool) -> bool {
+    let first: u8 = if tok.len() > 0u64 { tok.byte(0u64) } else { 0u8 }
+    let last_out: u8 = if out.len() > 0u64 { out.byte(out.len() - 1u64) } else { 0u8 }
+    let need_space = if out.is_empty() || is_cmd_letter(last_out) {
+        false
+    } else if force_space {
+        true
+    } else if first == 45u8 {
+        false // '-' starts a new token cleanly
+    } else if first == 46u8 && prev_had_dot {
+        false // '.5.5' is valid SVG path grammar!
+    } else {
+        true
+    }
+    if need_space {
+        out.push(" ")
+    }
+    out.push(tok)
+    tok.contains(".")
+}
+
+priv fn format_num_list(nums: [f64], decimals: u8, avd_arc_flags: bool) -> str {
+    let out: str = ""
+    let prev_dot = false
+    for i in 0..nums.len() {
+        let tok = format_compact_num(nums[i], decimals)
+        // For AVD arc commands (7 args), keep explicit spaces around flags (indices 3, 4, 5)
+        let force_sp = avd_arc_flags && (i == 4u64 || i == 5u64)
+        prev_dot = append_num_token(mut out, tok, prev_dot, force_sp)
+    }
+    out
+}
+
+priv fn round_to(val: f64, decimals: u8) -> f64 {
+    let sc = pow10_f64(decimals)
+    let r = if val * sc >= 0.0 {
+        (val * sc + 0.5).to_i64()
+    } else {
+        (val * sc - 0.5).to_i64()
+    }
+    r.to_f64() / sc
+}
+
+/// Optimize an SVG `d` / Android Vector Drawable `pathData` string:
+/// - Rounds coordinates to `decimals` places
+/// - Converts horizontal/vertical `L` into `H`/`V`
+/// - Picks shorter of absolute vs. relative per segment
+/// - Elides repeated command letters and unnecessary spaces
+/// - When `avd_safe` is true, keeps spaces between arc flags for Android PathParser safety
+pub fn optimize_svg_path(d: str, decimals: u8, avd_safe: bool) -> str {
+    let bytes = std.bytes.of_str(d)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+
+    let out: str = ""
+    let cur_cmd: u8 = 0u8
+    let last_emitted_cmd: u8 = 0u8
+    let prev_had_dot = false
+
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let first_move = true
+
+    while true {
+        skip_sep(bytes.view_of(), mut pos)
+        if pos >= n {
+            break
+        }
+        if is_cmd_letter(bytes[pos]) {
+            cur_cmd = bytes[pos]
+            pos += 1u64
+        } else if cur_cmd == 0u8 {
+            // Malformed path — return original safely
+            return d.clone()
+        }
+
+        if cur_cmd == 90u8 || cur_cmd == 122u8 {
+            if last_emitted_cmd != 90u8 && last_emitted_cmd != 122u8 {
+                out.push("Z")
+                last_emitted_cmd = 90u8
+                prev_had_dot = false
+            }
+            cx = sx
+            cy = sy
+            cur_cmd = 0u8
+            continue
+        }
+
+        if cur_cmd == 77u8 || cur_cmd == 109u8 {
+            let .Some(px) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(py) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let nx = if cur_cmd == 109u8 && !first_move { cx + px } else { px }
+            let ny = if cur_cmd == 109u8 && !first_move { cy + py } else { py }
+            let rnx = round_to(nx, decimals)
+            let rny = round_to(ny, decimals)
+
+            if first_move {
+                out.push("M")
+                let body = format_num_list([rnx, rny], decimals, false)
+                out.push(body)
+                prev_had_dot = body.contains(".")
+                last_emitted_cmd = 77u8
+                first_move = false
+            } else {
+                let abs_body = format_num_list([rnx, rny], decimals, false)
+                let rel_body = format_num_list([round_to(rnx - cx, decimals), round_to(rny - cy, decimals)], decimals, false)
+                if rel_body.len() < abs_body.len() {
+                    out.push("m")
+                    out.push(rel_body)
+                    prev_had_dot = rel_body.contains(".")
+                    last_emitted_cmd = 109u8
+                } else {
+                    out.push("M")
+                    out.push(abs_body)
+                    prev_had_dot = abs_body.contains(".")
+                    last_emitted_cmd = 77u8
+                }
+            }
+            cx = rnx
+            cy = rny
+            sx = rnx
+            sy = rny
+            // Implicit subsequent pairs after M/m become L/l
+            cur_cmd = if cur_cmd == 109u8 { 108u8 } else { 76u8 }
+            continue
+        }
+
+        if cur_cmd == 76u8 || cur_cmd == 108u8 || cur_cmd == 72u8 || cur_cmd == 104u8 || cur_cmd == 86u8 || cur_cmd == 118u8 {
+            let nx = cx
+            let ny = cy
+            if cur_cmd == 76u8 || cur_cmd == 108u8 {
+                let .Some(px) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+                let .Some(py) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+                nx = if cur_cmd == 108u8 { cx + px } else { px }
+                ny = if cur_cmd == 108u8 { cy + py } else { py }
+            } else if cur_cmd == 72u8 || cur_cmd == 104u8 {
+                let .Some(px) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+                nx = if cur_cmd == 104u8 { cx + px } else { px }
+            } else {
+                let .Some(py) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+                ny = if cur_cmd == 118u8 { cy + py } else { py }
+            }
+            let rnx = round_to(nx, decimals)
+            let rny = round_to(ny, decimals)
+            let dx = round_to(rnx - cx, decimals)
+            let dy = round_to(rny - cy, decimals)
+            if dx == 0.0 && dy == 0.0 {
+                continue
+            }
+
+            if dy == 0.0 {
+                // Horizontal segment -> H or h
+                let abs_s = format_compact_num(rnx, decimals)
+                let rel_s = format_compact_num(dx, decimals)
+                let abs_cost = abs_s.len() + (if last_emitted_cmd == 72u8 { 1u64 } else { 1u64 })
+                let rel_cost = rel_s.len() + (if last_emitted_cmd == 104u8 { 1u64 } else { 1u64 })
+                if rel_cost <= abs_cost {
+                    if last_emitted_cmd != 104u8 {
+                        out.push("h")
+                        last_emitted_cmd = 104u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, rel_s, prev_had_dot, false)
+                } else {
+                    if last_emitted_cmd != 72u8 {
+                        out.push("H")
+                        last_emitted_cmd = 72u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, abs_s, prev_had_dot, false)
+                }
+            } else if dx == 0.0 {
+                // Vertical segment -> V or v
+                let abs_s = format_compact_num(rny, decimals)
+                let rel_s = format_compact_num(dy, decimals)
+                if rel_s.len() <= abs_s.len() {
+                    if last_emitted_cmd != 118u8 {
+                        out.push("v")
+                        last_emitted_cmd = 118u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, rel_s, prev_had_dot, false)
+                } else {
+                    if last_emitted_cmd != 86u8 {
+                        out.push("V")
+                        last_emitted_cmd = 86u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, abs_s, prev_had_dot, false)
+                }
+            } else {
+                // Diagonal segment -> L or l (note M implicitly repeats L, m implicitly repeats l!)
+                let abs_b = format_num_list([rnx, rny], decimals, false)
+                let rel_b = format_num_list([dx, dy], decimals, false)
+                let abs_omit = last_emitted_cmd == 76u8 || last_emitted_cmd == 77u8
+                let rel_omit = last_emitted_cmd == 108u8 || last_emitted_cmd == 109u8
+                let abs_cost = abs_b.len() + (if abs_omit { 1u64 } else { 1u64 })
+                let rel_cost = rel_b.len() + (if rel_omit { 1u64 } else { 1u64 })
+                if rel_cost <= abs_cost {
+                    if !rel_omit {
+                        out.push("l")
+                        last_emitted_cmd = 108u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, format_compact_num(dx, decimals), prev_had_dot, false)
+                    prev_had_dot = append_num_token(mut out, format_compact_num(dy, decimals), prev_had_dot, false)
+                } else {
+                    if !abs_omit {
+                        out.push("L")
+                        last_emitted_cmd = 76u8
+                        prev_had_dot = false
+                    }
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rnx, decimals), prev_had_dot, false)
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rny, decimals), prev_had_dot, false)
+                }
+            }
+            cx = rnx
+            cy = rny
+            continue
+        }
+
+        if cur_cmd == 67u8 || cur_cmd == 99u8 {
+            // Cubic Bezier (6 coords)
+            let is_rel = cur_cmd == 99u8
+            let .Some(a1) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a2) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a3) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a4) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a5) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a6) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let x1 = round_to(if is_rel { cx + a1 } else { a1 }, decimals)
+            let y1 = round_to(if is_rel { cy + a2 } else { a2 }, decimals)
+            let x2 = round_to(if is_rel { cx + a3 } else { a3 }, decimals)
+            let y2 = round_to(if is_rel { cy + a4 } else { a4 }, decimals)
+            let x = round_to(if is_rel { cx + a5 } else { a5 }, decimals)
+            let y = round_to(if is_rel { cy + a6 } else { a6 }, decimals)
+
+            let abs_nums: [f64; 6] = [x1, y1, x2, y2, x, y]
+            let rel_nums: [f64; 6] = [
+                round_to(x1 - cx, decimals), round_to(y1 - cy, decimals),
+                round_to(x2 - cx, decimals), round_to(y2 - cy, decimals),
+                round_to(x - cx, decimals), round_to(y - cy, decimals),
+            ]
+            let abs_s = format_num_list(abs_nums, decimals, false)
+            let rel_s = format_num_list(rel_nums, decimals, false)
+            if rel_s.len() <= abs_s.len() {
+                if last_emitted_cmd != 99u8 {
+                    out.push("c")
+                    last_emitted_cmd = 99u8
+                    prev_had_dot = false
+                }
+                for k in 0..6u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
+                }
+            } else {
+                if last_emitted_cmd != 67u8 {
+                    out.push("C")
+                    last_emitted_cmd = 67u8
+                    prev_had_dot = false
+                }
+                for k in 0..6u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
+                }
+            }
+            cx = x
+            cy = y
+            continue
+        }
+
+        if cur_cmd == 83u8 || cur_cmd == 115u8 || cur_cmd == 81u8 || cur_cmd == 113u8 {
+            // Smooth cubic (S/s) or Quadratic (Q/q): 4 coords
+            let is_rel = cur_cmd == 115u8 || cur_cmd == 113u8
+            let up_cmd: u8 = if cur_cmd == 83u8 || cur_cmd == 115u8 { 83u8 } else { 81u8 }
+            let lo_cmd: u8 = up_cmd + 32u8
+            let .Some(a1) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a2) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a3) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a4) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let x1 = round_to(if is_rel { cx + a1 } else { a1 }, decimals)
+            let y1 = round_to(if is_rel { cy + a2 } else { a2 }, decimals)
+            let x = round_to(if is_rel { cx + a3 } else { a3 }, decimals)
+            let y = round_to(if is_rel { cy + a4 } else { a4 }, decimals)
+            let abs_nums: [f64; 4] = [x1, y1, x, y]
+            let rel_nums: [f64; 4] = [
+                round_to(x1 - cx, decimals), round_to(y1 - cy, decimals),
+                round_to(x - cx, decimals), round_to(y - cy, decimals),
+            ]
+            let abs_s = format_num_list(abs_nums, decimals, false)
+            let rel_s = format_num_list(rel_nums, decimals, false)
+            if rel_s.len() <= abs_s.len() {
+                if last_emitted_cmd != lo_cmd {
+                    out.push(if lo_cmd == 115u8 { "s" } else { "q" })
+                    last_emitted_cmd = lo_cmd
+                    prev_had_dot = false
+                }
+                for k in 0..4u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
+                }
+            } else {
+                if last_emitted_cmd != up_cmd {
+                    out.push(if up_cmd == 83u8 { "S" } else { "Q" })
+                    last_emitted_cmd = up_cmd
+                    prev_had_dot = false
+                }
+                for k in 0..4u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
+                }
+            }
+            cx = x
+            cy = y
+            continue
+        }
+
+        if cur_cmd == 84u8 || cur_cmd == 116u8 {
+            // Smooth quadratic T/t: 2 coords
+            let is_rel = cur_cmd == 116u8
+            let .Some(a1) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(a2) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let x = round_to(if is_rel { cx + a1 } else { a1 }, decimals)
+            let y = round_to(if is_rel { cy + a2 } else { a2 }, decimals)
+            let abs_nums: [f64; 2] = [x, y]
+            let rel_nums: [f64; 2] = [round_to(x - cx, decimals), round_to(y - cy, decimals)]
+            let abs_s = format_num_list(abs_nums, decimals, false)
+            let rel_s = format_num_list(rel_nums, decimals, false)
+            if rel_s.len() <= abs_s.len() {
+                if last_emitted_cmd != 116u8 {
+                    out.push("t")
+                    last_emitted_cmd = 116u8
+                    prev_had_dot = false
+                }
+                for k in 0..2u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, false)
+                }
+            } else {
+                if last_emitted_cmd != 84u8 {
+                    out.push("T")
+                    last_emitted_cmd = 84u8
+                    prev_had_dot = false
+                }
+                for k in 0..2u64 {
+                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, false)
+                }
+            }
+            cx = x
+            cy = y
+            continue
+        }
+
+        if cur_cmd == 65u8 || cur_cmd == 97u8 {
+            // Elliptical Arc A/a: rx ry x-axis-rotation large-arc-flag sweep-flag x y
+            let is_rel = cur_cmd == 97u8
+            let .Some(rx) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(ry) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(rot) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(laf) = parse_flag(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(swf) = parse_flag(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(ax) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let .Some(ay) = parse_number(bytes.view_of(), mut pos) else { return d.clone() }
+            let x = round_to(if is_rel { cx + ax } else { ax }, decimals)
+            let y = round_to(if is_rel { cy + ay } else { ay }, decimals)
+            let rrx = round_to(rx, decimals)
+            let rry = round_to(ry, decimals)
+            let rrot = round_to(rot, decimals)
+            let abs_nums: [f64; 7] = [rrx, rry, rrot, laf, swf, x, y]
+            let rel_nums: [f64; 7] = [rrx, rry, rrot, laf, swf, round_to(x - cx, decimals), round_to(y - cy, decimals)]
+            let abs_s = format_num_list(abs_nums, decimals, avd_safe)
+            let rel_s = format_num_list(rel_nums, decimals, avd_safe)
+            if rel_s.len() <= abs_s.len() {
+                if last_emitted_cmd != 97u8 {
+                    out.push("a")
+                    last_emitted_cmd = 97u8
+                    prev_had_dot = false
+                }
+                for k in 0..7u64 {
+                    let fsp = avd_safe && (k == 4u64 || k == 5u64)
+                    prev_had_dot = append_num_token(mut out, format_compact_num(rel_nums[k], decimals), prev_had_dot, fsp)
+                }
+            } else {
+                if last_emitted_cmd != 65u8 {
+                    out.push("A")
+                    last_emitted_cmd = 65u8
+                    prev_had_dot = false
+                }
+                for k in 0..7u64 {
+                    let fsp = avd_safe && (k == 4u64 || k == 5u64)
+                    prev_had_dot = append_num_token(mut out, format_compact_num(abs_nums[k], decimals), prev_had_dot, fsp)
+                }
+            }
+            cx = x
+            cy = y
+            continue
+        }
+
+        // Unknown command — bail safely
+        return d.clone()
+    }
+
+    if out.len() < d.len() { out } else { d.clone() }
+}
+
+test "svg path optimizer compacts L to H/V and rounds numbers" {
+    let raw = "M 10.000, 20.000 L 30.000, 20.000 L 30.000, 5.500 L 10.000, 5.500 Z"
+    let opt = optimize_svg_path(raw, 2u8, false)
+    assert opt.len() < raw.len()
+    assert opt == "M10 20h20V5.5H10Z"
+}

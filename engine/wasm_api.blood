@@ -1,11 +1,80 @@
 namespace skissa_png
 
-/// C / WebAssembly ABI entry point:
-/// Optimizes PNG, APNG, or GIF bytes from `input` into caller-allocated `out`.
-/// - `auto_index`: 0 = lossless, 1 = UI-safe auto-index, 2 = aggressive/lossy auto-index
-/// - `effort`: 0 = fast, 1 = balanced, 2 = max
-/// - `keep_color`: 0 = strip color profile chunks, 1 = keep iCCP/sRGB/gAMA/cHRM
-/// Returns bytes written (>= 0), -1 on decode error, -2 if `out` buffer is too small.
+/// Unified dispatch for CLI, staticlib (Ruwel), and WebAssembly:
+/// Auto-detects PNG, 16-bit PNG, APNG, GIF, JPEG, WebP, SVG, and Android Vector Drawable (AVD).
+/// - `out_fmt`:
+///   0 = Same format (enforces same-format never-grow rule!)
+///   1 = PNG / APNG
+///   2 = GIF
+///   3 = WebP (VP8L)
+///   4 = JPEG
+///   5 = SVG
+///   6 = Android Vector Drawable (AVD XML)
+pub fn optimize_or_convert(
+    input: [u8],
+    out_fmt: u8,
+    opts: OptimizeOptions,
+) -> OptimizeSummary needs { std.tasks.Tasks } fails { PngOptError } {
+    if is_svg_bytes(input) {
+        if out_fmt == 6u8 {
+            return convert_svg_to_avd(input, opts)?
+        }
+        return optimize_svg(input, opts)?
+    }
+    if is_avd_bytes(input) {
+        if out_fmt == 5u8 {
+            return convert_avd_to_svg(input, opts)?
+        }
+        return optimize_avd(input, opts)?
+    }
+    if is_jpeg_bytes(input) {
+        if out_fmt == 1u8 { return convert_raster_to_png(input, opts)? }
+        if out_fmt == 2u8 {
+            let img = decode_any_raster(input)?
+            let frames: Vec<ApngFrame> = [ApngFrame { rgba: move img.pixels, delay_num: 0u16, delay_den: 100u16 }]
+            let (b, _, gct_c) = encode_frames_as_gif(img.w, img.h, .None, frames.view_of(), opts.auto_index, opts.auto_index_cfg)
+            let fl = b.len()
+            return OptimizeSummary {
+                bytes: move b, orig_bytes: input.len(), lossless_bytes: fl, final_bytes: fl,
+                mode: "jpeg->gif", filter_name: "wildcard-LZW", palette_order: "freq-GCT",
+                color_type: 3u8, bit_depth: 8u8, palette_colors: gct_c, used_auto_index: true,
+                auto_index_note: "jpeg->gif", quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+            }
+        }
+        if out_fmt == 3u8 { return convert_to_webp(input, opts)? }
+        return optimize_jpeg(input, opts)?
+    }
+    if is_webp_bytes(input) {
+        if out_fmt == 1u8 { return convert_raster_to_png(input, opts)? }
+        if out_fmt == 2u8 {
+            let img = decode_any_raster(input)?
+            let frames: Vec<ApngFrame> = [ApngFrame { rgba: move img.pixels, delay_num: 0u16, delay_den: 100u16 }]
+            let (b, _, gct_c) = encode_frames_as_gif(img.w, img.h, .None, frames.view_of(), opts.auto_index, opts.auto_index_cfg)
+            let fl = b.len()
+            return OptimizeSummary {
+                bytes: move b, orig_bytes: input.len(), lossless_bytes: fl, final_bytes: fl,
+                mode: "webp->gif", filter_name: "wildcard-LZW", palette_order: "freq-GCT",
+                color_type: 3u8, bit_depth: 8u8, palette_colors: gct_c, used_auto_index: true,
+                auto_index_note: "webp->gif", quality: QualityReport { global_rmse: 0.0, worst_block_de: 0.0, p999_de: 0.0, max_pixel_de: 0.0 },
+            }
+        }
+        if out_fmt == 4u8 { return convert_to_jpeg(input, opts)? }
+        return optimize_webp(input, opts)?
+    }
+    if is_gif_bytes(input) {
+        if out_fmt == 1u8 { return convert_gif_to_apng(input, opts)? }
+        if out_fmt == 3u8 { return convert_to_webp(input, opts)? }
+        if out_fmt == 4u8 { return convert_to_jpeg(input, opts)? }
+        return optimize_gif(input, opts)?
+    }
+    // PNG / 16-bit PNG / APNG
+    if out_fmt == 2u8 { return convert_png_to_gif(input, opts)? }
+    if out_fmt == 3u8 { return convert_to_webp(input, opts)? }
+    if out_fmt == 4u8 { return convert_to_jpeg(input, opts)? }
+    optimize_png(input, opts)?
+}
+
+/// C / WebAssembly ABI entry point (same-format optimization).
 @export("skissa_optimize_png")
 pub fn skissa_optimize_png(
     input: [u8],
@@ -17,8 +86,9 @@ pub fn skissa_optimize_png(
     skissa_optimize(input, 0u8, auto_index, effort, keep_color, mut out)
 }
 
-/// Universal optimizer & cross-converter ABI:
-/// - `out_fmt`: 0 = same format as input (never grows!), 1 = force PNG/APNG, 2 = force GIF
+/// Universal optimizer & cross-converter ABI for native staticlib (Ruwel) and WASM (Web):
+/// - `out_fmt`: 0=same, 1=PNG/APNG, 2=GIF, 3=WebP, 4=JPEG, 5=SVG, 6=AVD XML
+/// Returns bytes written (>= 0), -1 on decode error, -2 if `out` buffer is too small.
 @export("skissa_optimize")
 pub fn skissa_optimize(
     input: [u8],
@@ -38,19 +108,8 @@ pub fn skissa_optimize(
             default_auto_index_config()
         },
     }
-    let in_is_gif = is_gif_bytes(input)
     let res = provide { std.tasks.PoolTasks } {
-        try {
-            if in_is_gif && out_fmt == 1u8 {
-                convert_gif_to_apng(input, opts)?
-            } else if in_is_gif {
-                optimize_gif(input, opts)?
-            } else if out_fmt == 2u8 {
-                convert_png_to_gif(input, opts)?
-            } else {
-                optimize_png(input, opts)?
-            }
-        } catch {
+        try { optimize_or_convert(input, out_fmt, opts)? } catch {
             _ => return -1i64
         }
     }

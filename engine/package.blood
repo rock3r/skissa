@@ -2,6 +2,6 @@ Package {
     name: "skissa_png"
     version: "0.1.0"
     entry: "skissa_png.main"
-    deps: [Dep { name: "image", source: .Blood }, Dep { name: "color", source: .Blood }]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "color", source: .Blood }, Dep { name: "xml", source: .Blood }]
     ffi: Ffi { symbols: ["skissa_optimize_png", "skissa_optimize"] }
 }

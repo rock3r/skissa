@@ -72,23 +72,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     }
 
     let input = std.sys.Fs.read(in_path)?
-    let in_is_gif = is_gif_bytes(input.view_of())
     let out_lower = std.text.ascii_lower_str(out_path)
-    let want_gif = out_lower.ends_with(".gif")
-    let want_png = out_lower.ends_with(".png") || out_lower.ends_with(".apng")
+    let out_fmt: u8 = if out_lower.ends_with(".png") || out_lower.ends_with(".apng") {
+        if is_gif_bytes(input.view_of()) || is_jpeg_bytes(input.view_of()) || is_webp_bytes(input.view_of()) { 1u8 } else { 0u8 }
+    } else if out_lower.ends_with(".gif") {
+        if is_gif_bytes(input.view_of()) { 0u8 } else { 2u8 }
+    } else if out_lower.ends_with(".webp") {
+        if is_webp_bytes(input.view_of()) { 0u8 } else { 3u8 }
+    } else if out_lower.ends_with(".jpg") || out_lower.ends_with(".jpeg") {
+        if is_jpeg_bytes(input.view_of()) { 0u8 } else { 4u8 }
+    } else if out_lower.ends_with(".svg") {
+        if is_svg_bytes(input.view_of()) { 0u8 } else { 5u8 }
+    } else if out_lower.ends_with(".xml") {
+        if is_avd_bytes(input.view_of()) { 0u8 } else { 6u8 }
+    } else {
+        0u8
+    }
 
     let res = provide { std.tasks.PoolTasks } {
-        try {
-            if in_is_gif && want_png {
-                convert_gif_to_apng(input.view_of(), opts)?
-            } else if in_is_gif {
-                optimize_gif(input.view_of(), opts)?
-            } else if want_gif {
-                convert_png_to_gif(input.view_of(), opts)?
-            } else {
-                optimize_png(input.view_of(), opts)?
-            }
-        } catch {
+        try { optimize_or_convert(input.view_of(), out_fmt, opts)? } catch {
             PngOptError.DecodeFailed { msg } => {
                 std.sys.Stdio.eprintln("decode error: $msg")
                 return 1u8
@@ -104,10 +106,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         }
     }
 
-    if do_verify && !res.used_auto_index {
-        let ok = if in_is_gif && !want_png {
+    if do_verify && !res.used_auto_index && out_fmt == 0u8 {
+        let ok = if is_gif_bytes(input.view_of()) {
             verify_lossless_gif(input.view_of(), res.bytes.view_of()) catch { _ => false }
-        } else if !in_is_gif && !want_gif {
+        } else if !is_jpeg_bytes(input.view_of()) && !is_webp_bytes(input.view_of()) && !is_svg_bytes(input.view_of()) && !is_avd_bytes(input.view_of()) {
             verify_lossless_png(input.view_of(), res.bytes.view_of()) catch { _ => false }
         } else {
             true
