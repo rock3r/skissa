@@ -51,8 +51,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             opts.auto_index_cfg = aggressive_auto_index_config()
         } else if a == "--strip" {
             opts.keep_meta = 0u8
+        } else if a == "--keep-color" {
+            opts.keep_meta = opts.keep_meta | META_COLOR
+        } else if a == "--keep-camera" {
+            opts.keep_meta = opts.keep_meta | META_CAMERA
+        } else if a == "--keep-gps" {
+            opts.keep_meta = opts.keep_meta | META_GPS
         } else if a == "--keep-metadata" {
-            opts.keep_meta = 2u8
+            opts.keep_meta = META_ALL
         } else if a == "--fast" {
             opts.effort = 0u8
         } else if a == "--balanced" {

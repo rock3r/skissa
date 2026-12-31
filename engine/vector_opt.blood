@@ -511,7 +511,7 @@ pub fn optimize_svg(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
     } else {
         3u8
     }
-    let out = optimize_xml_vector(input_bytes, false, decimals, options.keep_meta >= 2u8)?
+    let out = optimize_xml_vector(input_bytes, false, decimals, (options.keep_meta & META_OTHER) != 0u8)?
     let flen = out.len()
     OptimizeSummary {
         bytes: move out,
@@ -536,7 +536,7 @@ pub fn optimize_avd(input_bytes: [u8], options: OptimizeOptions) -> OptimizeSumm
     } else {
         3u8
     }
-    let out = optimize_xml_vector(input_bytes, true, decimals, options.keep_meta >= 2u8)?
+    let out = optimize_xml_vector(input_bytes, true, decimals, (options.keep_meta & META_OTHER) != 0u8)?
     let flen = out.len()
     OptimizeSummary {
         bytes: move out,

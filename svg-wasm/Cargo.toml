@@ -1,0 +1,18 @@
+[package]
+name = "skissa-svg-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rune-svg = { git = "https://github.com/anomalyco/rune.git", rev = "b3d6ff1e12877e8ead4fe001068cc41b9a6544c7", features = ["animated"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

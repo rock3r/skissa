@@ -2,6 +2,7 @@ import { buildZip } from './zip.js';
 
 const $ = id => document.getElementById(id);
 const wasmUrl = new URL('./skissa_png.wasm', import.meta.url).href;
+const svgWasmUrl = new URL('./skissa_svg.wasm', import.meta.url).href;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const settings = $('settings');
 const canvas = $('canvas');
@@ -42,9 +43,9 @@ function format(bytes) {
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'JPEG';
   if (bytes.length >= 12 && view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250) return 'WebP';
   if (bytes.length >= 12) {
-    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 1024)).toLowerCase();
+    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 2048)).toLowerCase();
     if (head.includes('<svg')) return 'SVG';
-    if (head.includes('<vector') && head.includes('android')) return 'AVD';
+    if ((head.includes('<vector') || head.includes('<animated-vector')) && head.includes('android')) return 'AVD';
   }
   return null;
 }
@@ -76,11 +77,16 @@ function imageUrl(bytes, fmt) {
 }
 
 function options() {
+  const keepMeta =
+    (settings.elements.metaColor.checked ? 1 : 0) |
+    (settings.elements.metaCamera.checked ? 2 : 0) |
+    (settings.elements.metaGps.checked ? 4 : 0) |
+    (settings.elements.metaOther.checked ? 8 : 0);
   return {
     autoIndex: Number(settings.elements.autoIndex.value),
     effort: Number(settings.elements.effort.value),
     outFmt: Number(settings.elements.outFmt.value),
-    keepMeta: Number(settings.elements.keepMeta.value),
+    keepMeta,
   };
 }
 
@@ -95,7 +101,7 @@ function pump() {
     item.status = 'Squeezing…';
     updateRow(item);
     if (item === selected) $('workingText').textContent = item.status;
-    slot.worker.postMessage({ type: 'optimize', jobId: item.jobId, wasmUrl, buffer, ...options() }, [buffer]);
+    slot.worker.postMessage({ type: 'optimize', jobId: item.jobId, wasmUrl, svgWasmUrl, buffer, ...options() }, [buffer]);
   }
 }
 
@@ -107,7 +113,7 @@ function startWorker() {
     if (data.type === 'init-error') return failed();
     if (data.type === 'ready') {
       slot.ready = true;
-      $('engineStatus').textContent = `Blood WASM · 485 KB gzipped · ${workers.filter(s => s.ready).length} local workers`;
+      $('engineStatus').textContent = `Blood WASM · 492 KB gzipped (+ lazy rune-svg) · ${workers.filter(s => s.ready).length} local workers`;
     } else if (slot.job?.id === data.jobId) {
       const { item } = slot.job;
       slot.job = null;

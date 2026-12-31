@@ -991,11 +991,20 @@ priv fn assemble_apng(
     ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
     write_chunk(mut out, b"IHDR", ihdr.view_of())
 
-    if keep_meta >= 1u8 {
-        for i in 0..color_chunks.len() {
-            let tag = color_chunks[i].tag
+    let keep_color = (keep_meta & META_COLOR) != 0u8
+    let keep_camera = (keep_meta & META_CAMERA) != 0u8
+    let keep_gps = (keep_meta & META_GPS) != 0u8
+    let keep_other = (keep_meta & META_OTHER) != 0u8
+
+    for i in 0..color_chunks.len() {
+        let tag = color_chunks[i].tag
+        if tag_eq_apng(tag, b"eXIf") {
+            if filter_exif_tiff(color_chunks[i].data.view_of(), keep_camera, keep_gps) is .Some(fe) {
+                write_chunk(mut out, b"eXIf", fe.view_of())
+            }
+        } else {
             let is_col = tag_eq_apng(tag, b"iCCP") || tag_eq_apng(tag, b"sRGB") || tag_eq_apng(tag, b"gAMA") || tag_eq_apng(tag, b"cHRM")
-            if is_col || (keep_meta >= 2u8 && !tag_eq_apng(tag, b"bKGD")) {
+            if (keep_color && is_col) || (keep_other && !is_col && !tag_eq_apng(tag, b"bKGD")) {
                 write_chunk(mut out, tag, color_chunks[i].data.view_of())
             }
         }

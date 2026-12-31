@@ -1,0 +1,438 @@
+// Pure-Blood EXIF / TIFF IFD privacy-safe filter for JPEG APP1 ("Exif\0\0") and PNG eXIf chunks.
+//
+// Supports independent selection of:
+//   - keep_camera: IFD0 camera/image tags + ExifIFD (0x8769) (Make, Model, Lens, ISO, Shutter, Date, Orientation...)
+//   - keep_gps:    GPSInfoIFD (0x8825) (+ Orientation 0x0112 so portrait orientation stays intact)
+//
+// Crucially, filtered TIFFs are REBUILT from scratch so scrubbed GPS or camera bytes are
+// physically absent from the output buffer (never merely unlinked pointers!).
+
+pub const META_COLOR: u8 = 1u8
+pub const META_CAMERA: u8 = 2u8
+pub const META_GPS: u8 = 4u8
+pub const META_OTHER: u8 = 8u8
+pub const META_ALL: u8 = 15u8
+
+priv const TAG_ORIENTATION: u16 = 0x0112u16
+priv const TAG_EXIF_IFD: u16 = 0x8769u16
+priv const TAG_GPS_IFD: u16 = 0x8825u16
+priv const TAG_INTEROP_IFD: u16 = 0xA005u16
+
+priv struct RawIfdEntry {
+    tag: u16,
+    typ: u16,
+    count: u32,
+    raw_bytes: Vec<u8>, // exact value bytes (length = count * type_size)
+}
+
+priv fn read_u16_e(data: [u8], pos: u64, le: bool) -> u16 {
+    if pos + 2u64 > data.len() { return 0u16 }
+    if le {
+        data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+    } else {
+        (data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16()
+    }
+}
+
+priv fn read_u32_e(data: [u8], pos: u64, le: bool) -> u32 {
+    if pos + 4u64 > data.len() { return 0u32 }
+    if le {
+        data[pos].to_u32()
+            | (data[pos + 1u64].to_u32() << 8u32)
+            | (data[pos + 2u64].to_u32() << 16u32)
+            | (data[pos + 3u64].to_u32() << 24u32)
+    } else {
+        (data[pos].to_u32() << 24u32)
+            | (data[pos + 1u64].to_u32() << 16u32)
+            | (data[pos + 2u64].to_u32() << 8u32)
+            | data[pos + 3u64].to_u32()
+    }
+}
+
+priv fn push_u16_e(mut out: Vec<u8>, v: u16, le: bool) {
+    if le {
+        out.push((v & 0xffu16).to_u8())
+        out.push(((v >> 8u16) & 0xffu16).to_u8())
+    } else {
+        out.push(((v >> 8u16) & 0xffu16).to_u8())
+        out.push((v & 0xffu16).to_u8())
+    }
+}
+
+priv fn push_u32_e(mut out: Vec<u8>, v: u32, le: bool) {
+    if le {
+        out.push((v & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+    } else {
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push((v & 0xffu32).to_u8())
+    }
+}
+
+priv fn write_u32_at(mut out: Vec<u8>, pos: u64, v: u32, le: bool) {
+    if pos + 4u64 > out.len() { return }
+    if le {
+        out[pos] = (v & 0xffu32).to_u8()
+        out[pos + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[pos + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[pos + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+    } else {
+        out[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+        out[pos + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[pos + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[pos + 3u64] = (v & 0xffu32).to_u8()
+    }
+}
+
+priv fn tiff_type_size(typ: u16) -> u64 {
+    if typ == 1u16 || typ == 2u16 || typ == 6u16 || typ == 7u16 { return 1u64 }
+    if typ == 3u16 || typ == 8u16 { return 2u64 }
+    if typ == 4u16 || typ == 9u16 || typ == 11u16 { return 4u64 }
+    if typ == 5u16 || typ == 10u16 || typ == 12u16 { return 8u64 }
+    0u64
+}
+
+priv fn parse_ifd(tiff: [u8], offset: u64, le: bool) -> Vec<RawIfdEntry> {
+    let entries: Vec<RawIfdEntry> = []
+    if offset + 2u64 > tiff.len() {
+        return entries
+    }
+    let count = read_u16_e(tiff, offset, le).to_u64()
+    if count > 512u64 {
+        return entries
+    }
+    let pos = offset + 2u64
+    for i in 0..count {
+        if pos + 12u64 > tiff.len() { break }
+        let tag = read_u16_e(tiff, pos, le)
+        let typ = read_u16_e(tiff, pos + 2u64, le)
+        let cnt = read_u32_e(tiff, pos + 4u64, le)
+        let tsz = tiff_type_size(typ)
+        if tsz > 0u64 && cnt.to_u64() <= 65536u64 {
+            let nbytes = cnt.to_u64() * tsz
+            let raw: Vec<u8> = []
+            if nbytes <= 4u64 {
+                for k in 0..nbytes {
+                    raw.push(tiff[pos + 8u64 + k])
+                }
+                entries.push(RawIfdEntry { tag, typ, count: cnt, raw_bytes: move raw })
+            } else {
+                let val_off = read_u32_e(tiff, pos + 8u64, le).to_u64()
+                if val_off + nbytes <= tiff.len() {
+                    for k in 0..nbytes {
+                        raw.push(tiff[val_off + k])
+                    }
+                    entries.push(RawIfdEntry { tag, typ, count: cnt, raw_bytes: move raw })
+                }
+            }
+        }
+        pos += 12u64
+    }
+    entries
+}
+
+priv fn find_subifd_offset(entries: [RawIfdEntry], target_tag: u16, le: bool) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].tag == target_tag && entries[i].raw_bytes.len() >= 4u64 {
+            let v = read_u32_e(entries[i].raw_bytes.view_of(), 0u64, le).to_u64()
+            if v > 0u64 {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Emit an IFD table + its external value payload at the end of `out`, returning the start offset.
+/// If `sub_tag_a`/`sub_tag_b` appear in `entries`, their 4-byte value field offsets are returned
+/// via `patch_a`/`patch_b` so the caller can patch them once sub-IFDs are emitted.
+priv fn write_ifd(
+    mut out: Vec<u8>,
+    entries: [RawIfdEntry],
+    le: bool,
+    patch_tag_a: u16,
+    mut patch_pos_a: u64,
+    patch_tag_b: u16,
+    mut patch_pos_b: u64,
+) -> u64 {
+    // Pad to even offset
+    if (out.len() & 1u64) != 0u64 {
+        out.push(0u8)
+    }
+    let start = out.len()
+    let n = entries.len()
+    push_u16_e(mut out, n.to_u16(), le)
+
+    // Reserve entries table (12 bytes each) + 4-byte next_ifd_offset = 0
+    let table_start = out.len()
+    let data_offset_pos: Vec<u64> = []
+    for i in 0..n {
+        let e = entries[i]
+        push_u16_e(mut out, e.tag, le)
+        push_u16_e(mut out, e.typ, le)
+        push_u32_e(mut out, e.count, le)
+        let val_field_pos = out.len()
+        if e.tag == patch_tag_a {
+            patch_pos_a = val_field_pos
+        }
+        if e.tag == patch_tag_b {
+            patch_pos_b = val_field_pos
+        }
+        if e.raw_bytes.len() <= 4u64 {
+            for k in 0..4u64 {
+                if k < e.raw_bytes.len() { out.push(e.raw_bytes[k]) } else { out.push(0u8) }
+            }
+            data_offset_pos.push(0u64)
+        } else {
+            push_u32_e(mut out, 0u32, le) // placeholder
+            data_offset_pos.push(val_field_pos)
+        }
+    }
+    push_u32_e(mut out, 0u32, le) // next IFD = 0 (drops IFD1 thumbnail bloat)
+
+    // Emit external payloads and patch their offsets
+    for i in 0..n {
+        if data_offset_pos[i] > 0u64 {
+            if (out.len() & 1u64) != 0u64 {
+                out.push(0u8)
+            }
+            let payload_off = out.len().to_u32()
+            write_u32_at(mut out, data_offset_pos[i], payload_off, le)
+            let raw = entries[i].raw_bytes.view_of()
+            for k in 0..raw.len() {
+                out.push(raw[k])
+            }
+        }
+    }
+    start
+}
+
+/// Filter raw TIFF bytes (no "Exif\0\0" prefix) according to `keep_camera` and `keep_gps`.
+/// Returns `.None` if no EXIF should be emitted, or `.Some(filtered_tiff)`.
+pub fn filter_exif_tiff(tiff: [u8], keep_camera: bool, keep_gps: bool) -> Option<Vec<u8>> {
+    if !keep_camera && !keep_gps {
+        return .None
+    }
+    if keep_camera && keep_gps {
+        return .Some(tiff.to_vec())
+    }
+    if tiff.len() < 14u64 {
+        return .None
+    }
+    let le = if tiff[0] == 0x49u8 && tiff[1] == 0x49u8 {
+        true
+    } else if tiff[0] == 0x4du8 && tiff[1] == 0x4du8 {
+        false
+    } else {
+        return .None
+    }
+    if read_u16_e(tiff, 2u64, le) != 42u16 {
+        return .None
+    }
+    let ifd0_off = read_u32_e(tiff, 4u64, le).to_u64()
+    let ifd0_all = parse_ifd(tiff, ifd0_off, le)
+    if ifd0_all.len() == 0u64 {
+        return .None
+    }
+
+    let exif_entries: Vec<RawIfdEntry> = []
+    if keep_camera {
+        if find_subifd_offset(ifd0_all.view_of(), TAG_EXIF_IFD, le) is .Some(eo) {
+            let parsed = parse_ifd(tiff, eo, le)
+            for i in 0..parsed.len() {
+                // Drop nested InteropIFD pointer to avoid dangling offset; keep all camera/EXIF tags!
+                if parsed[i].tag != TAG_INTEROP_IFD {
+                    exif_entries.push(RawIfdEntry {
+                        tag: parsed[i].tag,
+                        typ: parsed[i].typ,
+                        count: parsed[i].count,
+                        raw_bytes: parsed[i].raw_bytes.view_of().to_vec(),
+                    })
+                }
+            }
+        }
+    }
+
+    let gps_entries: Vec<RawIfdEntry> = []
+    if keep_gps {
+        if find_subifd_offset(ifd0_all.view_of(), TAG_GPS_IFD, le) is .Some(go) {
+            let parsed = parse_ifd(tiff, go, le)
+            for i in 0..parsed.len() {
+                gps_entries.push(RawIfdEntry {
+                    tag: parsed[i].tag,
+                    typ: parsed[i].typ,
+                    count: parsed[i].count,
+                    raw_bytes: parsed[i].raw_bytes.view_of().to_vec(),
+                })
+            }
+        }
+    }
+
+    // Build filtered IFD0
+    let ifd0_out: Vec<RawIfdEntry> = []
+    let has_gps = gps_entries.len() > 0u64
+    let has_exif = exif_entries.len() > 0u64
+
+    if keep_camera {
+        for i in 0..ifd0_all.len() {
+            let t = ifd0_all[i].tag
+            if t == TAG_GPS_IFD { continue }
+            if t == TAG_EXIF_IFD && !has_exif { continue }
+            ifd0_out.push(RawIfdEntry {
+                tag: t,
+                typ: ifd0_all[i].typ,
+                count: ifd0_all[i].count,
+                raw_bytes: ifd0_all[i].raw_bytes.view_of().to_vec(),
+            })
+        }
+    } else {
+        // GPS-only mode: if there is NO GPS IFD at all, emit nothing!
+        if !has_gps {
+            return .None
+        }
+        for i in 0..ifd0_all.len() {
+            let t = ifd0_all[i].tag
+            if t == TAG_ORIENTATION || t == TAG_GPS_IFD {
+                ifd0_out.push(RawIfdEntry {
+                    tag: t,
+                    typ: ifd0_all[i].typ,
+                    count: ifd0_all[i].count,
+                    raw_bytes: ifd0_all[i].raw_bytes.view_of().to_vec(),
+                })
+            }
+        }
+    }
+
+    if ifd0_out.len() == 0u64 {
+        return .None
+    }
+
+    // Rebuild clean TIFF from scratch
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    if le { out.push(0x49u8); out.push(0x49u8) } else { out.push(0x4du8); out.push(0x4du8) }
+    push_u16_e(mut out, 42u16, le)
+    push_u32_e(mut out, 8u32, le) // IFD0 starts immediately at byte 8
+
+    let patch_exif: u64 = 0u64
+    let patch_gps: u64 = 0u64
+    let _ = write_ifd(
+        mut out,
+        ifd0_out.view_of(),
+        le,
+        TAG_EXIF_IFD,
+        mut patch_exif,
+        TAG_GPS_IFD,
+        mut patch_gps,
+    )
+
+    if has_exif && patch_exif > 0u64 {
+        let dummy1: u64 = 0u64
+        let dummy2: u64 = 0u64
+        let off = write_ifd(mut out, exif_entries.view_of(), le, 0u16, mut dummy1, 0u16, mut dummy2)
+        write_u32_at(mut out, patch_exif, off.to_u32(), le)
+    }
+
+    if has_gps && patch_gps > 0u64 {
+        let dummy1: u64 = 0u64
+        let dummy2: u64 = 0u64
+        let off = write_ifd(mut out, gps_entries.view_of(), le, 0u16, mut dummy1, 0u16, mut dummy2)
+        write_u32_at(mut out, patch_gps, off.to_u32(), le)
+    }
+
+    .Some(out)
+}
+
+/// Filter JPEG APP1 Exif payload (starts with `Exif\0\0` followed by TIFF).
+pub fn filter_jpeg_exif_body(body: [u8], keep_camera: bool, keep_gps: bool) -> Option<Vec<u8>> {
+    if body.len() < 14u64
+        || body[0] != 69u8 || body[1] != 120u8 || body[2] != 105u8
+        || body[3] != 102u8 || body[4] != 0u8 || body[5] != 0u8
+    {
+        return .None
+    }
+    let filtered_tiff = filter_exif_tiff(body[6..body.len()], keep_camera, keep_gps)
+    let .Some(tiff) = filtered_tiff else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(6u64 + tiff.len())
+    out.push(69u8); out.push(120u8); out.push(105u8); out.push(102u8); out.push(0u8); out.push(0u8)
+    for i in 0..tiff.len() {
+        out.push(tiff[i])
+    }
+    .Some(out)
+}
+
+priv fn bytes_contain_ascii(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return false }
+    for i in 0..(hay.len() - needle.len() + 1u64) {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "exif filter independently scrubs gps or camera bytes" {
+    // Build a synthetic little-endian TIFF with:
+    //   IFD0: Make="Leica\0", Orientation=6, ExifIFD->..., GPSInfoIFD->...
+    //   ExifIFD: ISO=400
+    //   GPSIFD: GPSLatitudeRef="N\0", GPSMapDatum="WGS84\0"
+    let tiff: Vec<u8> = []
+    tiff.push(0x49u8); tiff.push(0x49u8)
+    push_u16_e(mut tiff, 42u16, true)
+    push_u32_e(mut tiff, 8u32, true)
+
+    let ifd0: Vec<RawIfdEntry> = [
+        RawIfdEntry { tag: 0x010Fu16, typ: 2u16, count: 6u32, raw_bytes: b"Leica\0".to_vec() },
+        RawIfdEntry { tag: TAG_ORIENTATION, typ: 3u16, count: 1u32, raw_bytes: [6u8, 0u8].to_vec() },
+        RawIfdEntry { tag: TAG_EXIF_IFD, typ: 4u16, count: 1u32, raw_bytes: [0u8, 0u8, 0u8, 0u8].to_vec() },
+        RawIfdEntry { tag: TAG_GPS_IFD, typ: 4u16, count: 1u32, raw_bytes: [0u8, 0u8, 0u8, 0u8].to_vec() },
+    ]
+    let exif_sub: Vec<RawIfdEntry> = [
+        RawIfdEntry { tag: 0x8827u16, typ: 3u16, count: 1u32, raw_bytes: [0x90u8, 0x01u8].to_vec() }, // ISO 400
+    ]
+    let gps_sub: Vec<RawIfdEntry> = [
+        RawIfdEntry { tag: 0x0001u16, typ: 2u16, count: 2u32, raw_bytes: b"N\0".to_vec() },
+        RawIfdEntry { tag: 0x0012u16, typ: 2u16, count: 6u32, raw_bytes: b"WGS84\0".to_vec() },
+    ]
+    let p_exif: u64 = 0u64
+    let p_gps: u64 = 0u64
+    let _ = write_ifd(mut tiff, ifd0.view_of(), true, TAG_EXIF_IFD, mut p_exif, TAG_GPS_IFD, mut p_gps)
+    let d1: u64 = 0u64
+    let d2: u64 = 0u64
+    let eo = write_ifd(mut tiff, exif_sub.view_of(), true, 0u16, mut d1, 0u16, mut d2)
+    write_u32_at(mut tiff, p_exif, eo.to_u32(), true)
+    let go = write_ifd(mut tiff, gps_sub.view_of(), true, 0u16, mut d1, 0u16, mut d2)
+    write_u32_at(mut tiff, p_gps, go.to_u32(), true)
+
+    assert bytes_contain_ascii(tiff.view_of(), b"Leica")
+    assert bytes_contain_ascii(tiff.view_of(), b"WGS84")
+
+    // 1. Strip both -> None
+    assert filter_exif_tiff(tiff.view_of(), false, false) is .None
+
+    // 2. Camera only (keep_camera=true, keep_gps=false): keeps Leica + ExifIFD, physically removes WGS84!
+    let cam_only = filter_exif_tiff(tiff.view_of(), true, false)
+    let .Some(cam_bytes) = cam_only else { assert false; return }
+    assert bytes_contain_ascii(cam_bytes.view_of(), b"Leica")
+    assert !bytes_contain_ascii(cam_bytes.view_of(), b"WGS84")
+
+    // 3. GPS only (keep_camera=false, keep_gps=true): keeps WGS84 + Orientation, physically removes Leica!
+    let gps_only = filter_exif_tiff(tiff.view_of(), false, true)
+    let .Some(gps_bytes) = gps_only else { assert false; return }
+    assert bytes_contain_ascii(gps_bytes.view_of(), b"WGS84")
+    assert !bytes_contain_ascii(gps_bytes.view_of(), b"Leica")
+
+    // 4. Both -> keeps both!
+    let both = filter_exif_tiff(tiff.view_of(), true, true)
+    let .Some(both_bytes) = both else { assert false; return }
+    assert bytes_contain_ascii(both_bytes.view_of(), b"Leica")
+    assert bytes_contain_ascii(both_bytes.view_of(), b"WGS84")
+}

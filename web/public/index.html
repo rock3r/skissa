@@ -179,11 +179,12 @@
         </div>
       </fieldset>
       <fieldset class="meta-group">
-        <legend>Metadata</legend>
-        <div class="segments">
-          <label><input type="radio" name="keepMeta" value="0">Strip all</label>
-          <label><input type="radio" name="keepMeta" value="1" checked>Color</label>
-          <label><input type="radio" name="keepMeta" value="2">Keep all</label>
+        <legend>Keep metadata</legend>
+        <div class="meta-checks" role="group" aria-label="Metadata to preserve">
+          <label title="ICC, sRGB, gAMA and cHRM color profiles"><input type="checkbox" name="metaColor" value="1" checked>Color</label>
+          <label title="EXIF camera settings (make, model, lens, ISO, exposure, date) without GPS"><input type="checkbox" name="metaCamera" value="2">Camera</label>
+          <label title="EXIF GPS location coordinates only (scrubs camera info unless Camera is also checked)"><input type="checkbox" name="metaGps" value="4">GPS</label>
+          <label title="XMP, IPTC, comments, PNG text chunks and SVG metadata"><input type="checkbox" name="metaOther" value="8">Other</label>
         </div>
       </fieldset>
     </form>
@@ -203,7 +204,7 @@
       <button><img src="./samples/ui-menus-dark.png" draggable="false" alt=""><span>Retina UI<small>PNG · 106 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/anim-patches.apng" draggable="false" alt=""><span>Motion<small>APNG · 30 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/pixel-font.gif" draggable="false" alt=""><span>Pixel font<small>GIF · 180 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
-      <button><img src="./samples/skissa-badge.svg" draggable="false" alt=""><span>Vector icon<small>SVG · 1.5 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
+      <button><img src="./samples/anim-press.svg" draggable="false" alt=""><span>Anim SVG<small>SVG · 1 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
     </section>
   </main>
   <footer><span>Skissa means “squeeze” in Veneto.</span><span>Powered by Blood WebAssembly</span></footer>
