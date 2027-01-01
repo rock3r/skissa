@@ -159,8 +159,8 @@ main:has(#queue:not([hidden])) { grid-template-areas: 'press settings' 'queue qu
 kbd { display: inline-grid; place-items: center; min-width: 26px; height: 26px; font: 750 .875rem Figtree,sans-serif; padding: 0 6px; border-radius: 6px; border: 1.5px solid #d5c8ff; background-color: #ffffff19; }
 kbd:first-child { margin-left: 4px; }
 .jaw,.squishy,#sparks { transition: transform 240ms var(--ease-out); }
-.squishy { transform-origin: 200px 157px; }
-#sparks { transform-origin: center; }
+.squishy { transform-box: view-box; transform-origin: 200px 157px; }
+#sparks { transform-box: view-box; transform-origin: 200px 112px; }
 #wink { display: none; }
 :is(#working.squeezing,#dropZone:active,body:has(#drag:not([hidden]))) .jaw { transform: translateY(36px); }
 :is(#working.squeezing,#dropZone:active,body:has(#drag:not([hidden]))) .squishy { transform: scale(1.31,.57); }
@@ -275,10 +275,10 @@ li strong:empty { display: none; }
 .sweat { opacity: 0; }
 #working { --stroke-time: 860ms; overflow-wrap: anywhere; }
 #working :is(.jaw,.squishy,#sparks) { transition: none; }
-.squeezing :is(.jaw,.squishy,#sparks,.sweat) { animation: piston var(--stroke-time) ease-in-out infinite; }
-.squeezing .squishy { animation-name: pulp; }
-.squeezing #sparks { animation-name: flare; }
-.squeezing .sweat { transform-origin: 200px 100px; animation-name: puff; }
+.squeezing .jaw { animation: piston var(--stroke-time) ease-in-out infinite; }
+.squeezing .squishy { animation: pulp var(--stroke-time) ease-in-out infinite; }
+.squeezing #sparks { animation: flare var(--stroke-time) ease-in-out infinite; }
+.squeezing .sweat { transform-box: view-box; transform-origin: 200px 100px; animation: puff var(--stroke-time) ease-in-out infinite; }
 @keyframes piston {
   0%,100% { transform: translateY(3px); }
   23%,39% { transform: translateY(38px); }
