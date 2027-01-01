@@ -84,6 +84,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: rock3r/ruwel
+          # Pinned: later commits rename the package that desktop/Cargo.toml depends on.
+          ref: 545358b43ff458e39e54c0dc60446a2e369ad703
           path: ruwel
 
       - name: Select Xcode 26 or later
