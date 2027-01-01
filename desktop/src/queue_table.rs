@@ -30,12 +30,20 @@ pub fn queue_table(
     let header_fg = t.global_colors.text.info;
     let header_font = t.typography.small.to_rune();
 
+    let has_cross_fmt = app.items.iter().any(|it| {
+        let out = it.outcome();
+        out.out_format.is_some_and(|of| of != out.orig_format)
+    });
+    let fmt_col_w = if has_cross_fmt { 76.0 } else { 50.0 };
+    let size_col_w = if compact { 60.0 } else { 138.0 };
+    let savings_col_w = 72.0;
+
     let mut hdr = row()
         .key("queue_table_header")
         .w_full()
         .h(26.0)
         .px(12.0)
-        .gap(8.0)
+        .gap(10.0)
         .items_center()
         .fill(header_bg)
         .child(el().w(20.0))
@@ -50,14 +58,11 @@ pub fn queue_table(
     if !compact {
         hdr = hdr.child(
             row()
-                .w(88.0)
+                .w(fmt_col_w)
                 .items_center()
                 .child(text("Format").font(header_font).color(header_fg)),
         );
     }
-
-    let size_col_w = if compact { 64.0 } else { 142.0 };
-    let savings_col_w = if compact { 76.0 } else { 88.0 };
 
     hdr = hdr
         .child(
@@ -92,6 +97,7 @@ pub fn queue_table(
             is_selected,
             table_focused,
             compact,
+            fmt_col_w,
             size_col_w,
             savings_col_w,
         ));
@@ -166,6 +172,7 @@ fn build_row(
     selected: bool,
     table_focused: bool,
     compact: bool,
+    fmt_col_w: f32,
     size_col_w: f32,
     savings_col_w: f32,
 ) -> El {
@@ -173,7 +180,8 @@ fn build_row(
     let base_font = t.typography.label_text_style.to_rune();
     let small_font = t.typography.small.to_rune();
     let row_key = format!("queue_row_{}", item.id);
-    let hovered = app.ix().state(&row_key, true).hovered;
+    let hover_key = format!("queue_row_hover_{}", item.id);
+    let hovered = app.ix().state(&hover_key, true).hovered;
 
     let sel_inactive = t
         .simple_list_item
@@ -266,7 +274,7 @@ fn build_row(
             Color::srgb(0x474C57)
         };
         Some(
-            row().w(88.0).items_center().child(
+            row().w(fmt_col_w).items_center().child(
                 row()
                     .px(6.0)
                     .py(2.0)
@@ -313,12 +321,12 @@ fn build_row(
         .child(el().grow(1.0))
         .child(savings_badge);
 
-    let mut r = row()
-        .key(row_key.clone())
+    let mut inner = row()
+        .key(hover_key.clone())
         .w_full()
         .h(34.0)
         .px(12.0)
-        .gap(8.0)
+        .gap(10.0)
         .items_center()
         .fill(row_bg)
         .on_press(move |a: &mut SkissaApp, tx: &mut rune::Tx| {
@@ -329,18 +337,17 @@ fn build_row(
         .child(file_cell);
 
     if let Some(fmt_cell) = format_badge {
-        r = r.child(fmt_cell);
+        inner = inner.child(fmt_cell);
     }
-    let r = r.child(size_cell).child(savings_cell);
+    let inner = track_hover::<SkissaApp>(inner.child(size_cell).child(savings_cell), hover_key);
     let item_id = item.id;
-    let r = context_menu_area(
+    context_menu_area(
         cx,
         app,
-        r,
-        row_key.clone(),
+        el().w_full().h(34.0).child(inner),
+        row_key,
         move |a: &mut SkissaApp, at| a.open_row_context_menu(item_id, at),
-    );
-    track_hover::<SkissaApp>(r, row_key)
+    )
 }
 
 /// Native right-click context menu for any queue table row: transcode directly from the
@@ -576,5 +583,53 @@ fn short_fmt(fmt: crate::engine::ImageFormat) -> &'static str {
         crate::engine::ImageFormat::Avd => "AVD",
         crate::engine::ImageFormat::AnimatedAvd => "AVD*",
         crate::engine::ImageFormat::Unknown => "?",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Effort, ImageFormat};
+    use crate::state::{ItemStatus, SkissaApp};
+    use crate::ui;
+    use rune::PointerButton;
+    use ruwel_test::TestWindow;
+
+    #[test]
+    fn right_click_on_row_opens_context_menu() {
+        let mut app = SkissaApp::new();
+        app.config.effort = Effort::Fast;
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../web/public/samples/ui-menus-dark.png");
+        let bytes = std::fs::read(&sample).unwrap();
+        app.items.push(crate::state::QueueItem {
+            id: 1,
+            name: "ui-menus-dark.png".to_owned(),
+            source_path: None,
+            source_stamp: None,
+            backup_path: None,
+            orig_bytes: std::sync::Arc::from(bytes),
+            orig_format: ImageFormat::Png,
+            width: 1440,
+            height: 840,
+            target_fmt: None,
+            status: ItemStatus::Queued,
+            generation: 1,
+            saved_to: None,
+        });
+        app.compress_all_blocking();
+
+        let mut ui = TestWindow::new(720.0, 480.0).open(app, ui::view);
+        let (x, y) = ui.rt.find("queue_row_1").expect("queue_row_1 present");
+        ui.rt.pointer_move(x, y);
+        ui.advance(0.05);
+        ui.rt.button_down(x, y, PointerButton::Secondary);
+        ui.rt.button_up(x, y, PointerButton::Secondary);
+        ui.advance(0.05);
+        assert!(
+            ui.rt.state.row_ctx.is_some(),
+            "right-clicking queue_row_1 at ({x}, {y}) did NOT open row_ctx!"
+        );
+        assert!(ui.has("row_context_menu"), "row_context_menu popup did not render!");
     }
 }

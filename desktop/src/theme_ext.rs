@@ -21,7 +21,11 @@ use ruwel::Theme;
 /// - **Segmented-control selected indicator**: meets WCAG non-text contrast (>= 3.0:1)
 ///   for selected borders against adjacent backgrounds in both Dark and Light.
 pub fn skissa_theme(dark: bool) -> Theme {
-    let mut theme = if dark { Theme::dark() } else { Theme::light() };
+    let mut theme = if dark {
+        Theme::dark()
+    } else {
+        Theme::light_with_light_header()
+    };
 
     if dark {
         // Dark gray(4) #43454A: crisp separation from panel_background (#2B2D30),

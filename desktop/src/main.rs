@@ -10,7 +10,7 @@ mod theme_ext;
 mod ui;
 mod vector_raster;
 
-use rune::AppSpec;
+use rune::{AppSpec, Chrome};
 use ruwel_app::tasks;
 use ruwel_app_core::tasks::connect;
 use state::SkissaApp;
@@ -30,6 +30,14 @@ fn init_gui_app() -> SkissaApp {
     app
 }
 
+fn poll_app(app: &mut SkissaApp, clock: f64, tx: &mut rune::Tx) -> bool {
+    let t_changed = tasks::poll(app, tx, |a| &mut a.background);
+    let tip_style = ruwel::Theme::light().tooltip;
+    let presses = app.ix.presses;
+    let tips_changed = app.tips.poll(&tip_style, clock, presses, tx);
+    t_changed || tips_changed
+}
+
 fn app_spec(initial_paths: Vec<PathBuf>) -> AppSpec<SkissaApp> {
     if let Ok(mut guard) = INITIAL_GUI_PATHS.lock() {
         *guard = initial_paths;
@@ -37,7 +45,7 @@ fn app_spec(initial_paths: Vec<PathBuf>) -> AppSpec<SkissaApp> {
     let mut spec = AppSpec::new("Skissa", (720.0, 480.0), init_gui_app, ui::view);
     spec.min_size = Some((540.0, 380.0));
     spec.setup = Some(|app: &mut SkissaApp, waker| app.register_waker(waker));
-    spec.poll = Some(|app: &mut SkissaApp, _env, tx| tasks::poll(app, tx, |a| &mut a.background));
+    spec.poll = Some(poll_app);
     spec
 }
 
@@ -46,7 +54,12 @@ fn main() {
     match cli::parse_args(&raw_args) {
         Ok(cli::CliAction::LaunchGui(initial_paths)) => {
             let app = ruwel::fonts::app(app_spec(initial_paths))
-                .on_open_files(|a: &mut SkissaApp, paths, _| a.add_paths(paths));
+                .on_open_files(|a: &mut SkissaApp, paths, _| a.add_paths(paths))
+                .chrome(Chrome {
+                    full_size_content: true,
+                    traffic_lights: Some((14.0, 13.0)),
+                    drag_regions: true,
+                });
             connect(&app, |a| &mut a.background.tasks);
             app.run();
         }
@@ -560,12 +573,76 @@ mod tests {
             );
             app2.sync_list_items();
 
+            // Open at 840x560 WITH layout linter ENABLED!
             let b2 = TestWindow::new(840.0, 560.0);
             let mut ui2 = if dark { b2.dark().open(app2, ui::view) } else { b2.open(app2, ui::view) };
             assert!(ui2.has("inspector_active"));
             ui2.press("Tab");
             ui2.press("Tab");
         }
+    }
+
+    #[test]
+    fn title_bar_clears_traffic_lights_and_hover_tooltips_and_right_click_work() {
+        let png = load_bundled_sample("ui-menus-dark.png").unwrap();
+        let mut app = SkissaApp::new();
+        app.config.effort = Effort::Fast;
+        app.items.push(mk_item(1, "ui-menus-dark.png", png, ImageFormat::Png, 1440, 840));
+        app.compress_all_blocking();
+
+        let mut ui = TestWindow::new(720.0, 480.0).open(app, ui::view);
+
+        // 1. Title bar sits at top (>= 38pt) so table header never collides with macOS traffic lights
+        let els = ui.rt.elements();
+        let bar = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("skissa_title_bar"))
+            .expect("skissa_title_bar present");
+        let hdr = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("queue_table_header"))
+            .expect("queue_table_header present");
+        assert!(bar.rect[3] >= 38.0, "title bar height too small: {:?}", bar.rect);
+        assert!(
+            hdr.rect[1] >= bar.rect[3],
+            "table header y={} overlaps title bar h={}",
+            hdr.rect[1],
+            bar.rect[3]
+        );
+
+        // 2. Hovering Settings icon button shows real tooltip after show delay
+        let (sx, sy) = ui.rt.find("open_settings").expect("open_settings present");
+        ui.rt.pointer_move(sx, sy);
+        for _ in 0..25 {
+            ui.advance(0.05);
+            ui.update(|app, tx| {
+                poll_app(app, tx.clock(), tx);
+            });
+        }
+        assert!(
+            ui.has("tip_open_settings"),
+            "hovering open_settings did not show tooltip!"
+        );
+
+        // 3. Right-clicking on the filename area of row 1 opens context menu & Inspect works
+        let row_rect = ui
+            .rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("queue_row_1"))
+            .expect("queue_row_1 present")
+            .rect;
+        let rx = row_rect[0] + 90.0; // right on top of the filename text!
+        let ry = row_rect[1] + row_rect[3] * 0.5;
+        ui.rt.pointer_move(rx, ry);
+        ui.advance(0.05);
+        ui.rt.button_down(rx, ry, rune::PointerButton::Secondary);
+        ui.rt.button_up(rx, ry, rune::PointerButton::Secondary);
+        ui.advance(0.05);
+        assert!(ui.has("row_context_menu"), "right-click on filename text did not open context menu!");
+        ui.click("ctx_inspect");
+        assert!(ui.rt.state.show_inspector, "clicking Inspect Preview in context menu did not open inspector!");
+        assert!(ui.rt.state.row_ctx.is_none(), "context menu did not close after clicking item!");
     }
 
     #[test]
