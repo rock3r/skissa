@@ -18,6 +18,7 @@ use ruwel::menu::MenuState;
 use ruwel::popup;
 use ruwel::scrollable_container::{HasScrolls, Scrolls};
 use ruwel::selectable_list::{ListItem, SelectableList};
+use ruwel::tooltip::TooltipState;
 use ruwel::{HasIx, Icons, Ix, icons::{Bundle, Embedded}};
 use ruwel_app::tasks::TaskList;
 use ruwel_app_core::tasks::Outcome;
@@ -210,6 +211,35 @@ impl SettingsTab {
     }
 }
 
+#[derive(Default)]
+pub struct BottomBarTooltips {
+    pub add: TooltipState,
+    pub export: TooltipState,
+    pub clear: TooltipState,
+    pub inspector: TooltipState,
+    pub settings: TooltipState,
+}
+
+impl BottomBarTooltips {
+    pub fn poll(&mut self, style: &ruwel::theme::TooltipStyle, clock: f64, presses: u32, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for tip in [
+            &mut self.add,
+            &mut self.export,
+            &mut self.clear,
+            &mut self.inspector,
+            &mut self.settings,
+        ] {
+            let (c, next) = tip.poll(style, clock, presses);
+            changed |= c;
+            if let Some(at) = next {
+                tx.wake_at(at);
+            }
+        }
+        changed
+    }
+}
+
 pub struct RowContextMenu {
     pub item_id: u64,
     pub at: (f32, f32),
@@ -290,6 +320,7 @@ pub struct SkissaApp {
     pub items: Vec<QueueItem>,
     pub list: SelectableList,
     pub scrolls: Scrolls,
+    pub tips: BottomBarTooltips,
     pub row_ctx: Option<RowContextMenu>,
     pub row_ctx_menu: MenuState,
     pub background: TaskList<SkissaApp>,
@@ -342,7 +373,7 @@ impl SkissaApp {
             .join(format!("session-{}", std::process::id()));
 
         Self {
-            ix: Ix::default(),
+            ix: Ix::tracking_activation(),
             icons,
             config: OptimizeConfig::default(),
             save_in_place: true,
@@ -354,11 +385,12 @@ impl SkissaApp {
             theme_choice: ThemeChoice::System,
             preview_mode: PreviewMode::SideBySide,
             backdrop: Backdrop::Surface,
-            split_fraction: 0.44,
+            split_fraction: 0.36,
             drop_hovered: false,
             items: Vec::new(),
             list: SelectableList::new(Vec::new(), SelectionMode::Single),
             scrolls: Scrolls::default(),
+            tips: BottomBarTooltips::default(),
             row_ctx: None,
             row_ctx_menu: MenuState::default(),
             background: TaskList::default(),

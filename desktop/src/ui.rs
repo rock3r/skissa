@@ -11,13 +11,16 @@ use crate::theme_ext::skissa_theme;
 use rune::{Beat, Cx, El, FileDialogOptions, LoopSpec, Sequence, col, el, row, text};
 use ruwel::button::{ButtonKind, button_tx};
 use ruwel::divider::{Orientation, divider};
-use ruwel::icon_button::{IconButton, IconButtonKind};
+use ruwel::icon_button::{IconButton, IconButtonKind, icon_action_tooltip_placement};
 use ruwel::icons::AllIconsKeys;
 use ruwel::image::{ContentScale, async_image};
 use ruwel::info_text::info_text;
+use ruwel::interaction::track_window_activation;
 use ruwel::segmented_control::segmented_control;
 use ruwel::split_layout::{Panes, SplitKeys, horizontal_split_layout};
 use ruwel::theme::Theme;
+use ruwel::title_bar::title_bar;
+use ruwel::tooltip::{tooltip_area, tooltip_popup, tooltip_text};
 use ruwel_app::tasks::{task_indicator, task_popup};
 
 /// Calm occasional nudge for the centered empty-state drop arrow (~every 5s, holds still under Reduce Motion).
@@ -85,6 +88,30 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
         .iter()
         .any(|it| matches!(it.status, ItemStatus::Queued | ItemStatus::Running));
 
+    // Native Ruwel title bar: gives macOS traffic lights their own clean 40pt chrome band,
+    // supports window dragging, and dims subtly when inactive.
+    let insets = cx.chrome_insets();
+    let top_chrome = title_bar(
+        &theme,
+        "skissa_title_bar",
+        app.ix.window_active,
+        None,
+        |tb| {
+            let side_pad = insets.leading.max(insets.trailing).max(16.0);
+            row()
+                .w_full()
+                .h_full()
+                .pl(side_pad)
+                .pr(side_pad)
+                .center()
+                .child(
+                    text("Skissa")
+                        .font(theme.typography.h4_text_style.to_rune())
+                        .color(tb.content),
+                )
+        },
+    );
+
     // Main content: calm drop target when empty, rich table when populated,
     // or clean split table + side-by-side Preview Inspector when toggled on.
     let main_content = if !has_items {
@@ -106,8 +133,8 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
             Panes {
                 first: left,
                 second: right,
-                first_min: Some(280.0),
-                second_min: Some(380.0),
+                first_min: Some(240.0),
+                second_min: Some(420.0),
             },
         )
         .w_full()
@@ -122,11 +149,15 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
             .child(queue_table(app, cx, &theme, dark, scale, false))
     };
 
-    // Single crisp icon-driven bottom bar (no `Again`, no `···`, no toolbar clutter)
-    let add_btn = IconButton::new("add_files", "Add files")
-        .icon(AllIconsKeys::General::Add)
-        .on_click_tx(open_files_dialog)
-        .view(app, &theme, &app.icons, scale);
+    // Single crisp icon-driven bottom bar with real hover tooltips on every icon button.
+    let add_btn = tooltip_area(
+        &theme.tooltip,
+        |a: &mut SkissaApp| &mut a.tips.add,
+        IconButton::new("add_files", "Add files")
+            .icon(AllIconsKeys::General::Add)
+            .on_click_tx(open_files_dialog)
+            .view(app, &theme, &app.icons, scale),
+    );
 
     let (done_n, fail_n, tot_orig, tot_opt) = app.totals();
     let bottom_text = if !has_running && (done_n > 0 || fail_n > 0) {
@@ -135,31 +166,76 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
         app.status_line.clone()
     };
 
+    // When a background job is running, show the compact Ruwel task indicator IN PLACE of
+    // bottom_text (never duplicating status text or pushing the right-side icon buttons!).
+    let center_status = match task_indicator(
+        app,
+        cx,
+        &theme,
+        &app.icons,
+        |a: &SkissaApp| &a.background,
+        |a: &mut SkissaApp| &mut a.background,
+    ) {
+        Some(ind) => row()
+            .key("bottom_task_slot")
+            .min_w(0.0)
+            .grow(1.0)
+            .items_center()
+            .child(ind),
+        None => row()
+            .key("bottom_status_slot")
+            .min_w(0.0)
+            .grow(1.0)
+            .items_center()
+            .child(
+                info_text(&theme, scale, &bottom_text)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+    };
+
     let export_btn = (!app.save_in_place && has_done).then(|| {
-        IconButton::new("export_all", "Export all optimized copies")
-            .icon(AllIconsKeys::Actions::MenuSaveall)
-            .on_click_tx(export_folder_dialog)
-            .view(app, &theme, &app.icons, scale)
+        tooltip_area(
+            &theme.tooltip,
+            |a: &mut SkissaApp| &mut a.tips.export,
+            IconButton::new("export_all", "Export all optimized copies")
+                .icon(AllIconsKeys::Actions::MenuSaveall)
+                .on_click_tx(export_folder_dialog)
+                .view(app, &theme, &app.icons, scale),
+        )
     });
 
-    let clear_btn = IconButton::new("clear_all", "Clear list")
-        .icon(AllIconsKeys::General::Delete)
-        .enabled(has_items)
-        .on_click(|a: &mut SkissaApp| a.clear_all())
-        .view(app, &theme, &app.icons, scale);
+    let clear_btn = tooltip_area(
+        &theme.tooltip,
+        |a: &mut SkissaApp| &mut a.tips.clear,
+        IconButton::new("clear_all", "Clear list")
+            .icon(AllIconsKeys::General::Delete)
+            .enabled(has_items)
+            .on_click(|a: &mut SkissaApp| a.clear_all())
+            .view(app, &theme, &app.icons, scale),
+    );
 
-    let inspector_btn = IconButton::new("toggle_inspector", "Toggle preview inspector")
-        .icon(AllIconsKeys::Actions::Preview)
-        .kind(IconButtonKind::Toggleable(app.show_inspector))
-        .enabled(has_items)
-        .on_click(|a: &mut SkissaApp| a.toggle_inspector())
-        .view(app, &theme, &app.icons, scale);
+    let inspector_btn = tooltip_area(
+        &theme.tooltip,
+        |a: &mut SkissaApp| &mut a.tips.inspector,
+        IconButton::new("toggle_inspector", "Toggle preview inspector")
+            .icon(AllIconsKeys::Actions::Preview)
+            .kind(IconButtonKind::Toggleable(app.show_inspector))
+            .enabled(has_items)
+            .on_click(|a: &mut SkissaApp| a.toggle_inspector())
+            .view(app, &theme, &app.icons, scale),
+    );
 
-    let settings_btn = IconButton::new("open_settings", "Settings")
-        .icon(AllIconsKeys::General::Settings)
-        .kind(IconButtonKind::Toggleable(app.settings_open))
-        .on_click(|a: &mut SkissaApp| a.open_settings())
-        .view(app, &theme, &app.icons, scale);
+    let settings_btn = tooltip_area(
+        &theme.tooltip,
+        |a: &mut SkissaApp| &mut a.tips.settings,
+        IconButton::new("open_settings", "Settings")
+            .icon(AllIconsKeys::General::Settings)
+            .kind(IconButtonKind::Toggleable(app.settings_open))
+            .on_click(|a: &mut SkissaApp| a.open_settings())
+            .view(app, &theme, &app.icons, scale),
+    );
 
     let bottom_bar = row()
         .key("auto_bottom_bar")
@@ -170,24 +246,37 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
         .items_center()
         .fill(theme.global_colors.panel_background)
         .child(add_btn)
-        .child(
-            info_text(&theme, scale, &bottom_text)
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate(),
-        )
+        .child(center_status)
         .children(export_btn)
         .child(clear_btn)
         .child(inspector_btn)
-        .child(settings_btn)
-        .children(task_indicator(
-            app,
-            cx,
-            &theme,
-            &app.icons,
-            |a: &SkissaApp| &a.background,
-            |a: &mut SkissaApp| &mut a.background,
-        ));
+        .child(settings_btn);
+
+    let tip_place = icon_action_tooltip_placement();
+    let tip_popups: Vec<El> = [
+        ("add_files", "tip_add_files", &app.tips.add, "Add files…"),
+        (
+            "export_all",
+            "tip_export_all",
+            &app.tips.export,
+            "Export optimized copies…",
+        ),
+        ("clear_all", "tip_clear_all", &app.tips.clear, "Clear list"),
+        (
+            "toggle_inspector",
+            "tip_toggle_inspector",
+            &app.tips.inspector,
+            "Toggle preview inspector",
+        ),
+        ("open_settings", "tip_open_settings", &app.tips.settings, "Settings"),
+    ]
+    .into_iter()
+    .filter_map(|(area, key, st, label)| {
+        tooltip_popup(app, cx, &theme.tooltip, &tip_place, area, key, st, || {
+            tooltip_text(&theme, &theme.tooltip, scale, label)
+        })
+    })
+    .collect();
 
     let mut root = col()
         .key("skissa_root")
@@ -199,9 +288,11 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
             a.drop_hovered = false;
             a.add_paths(paths);
         })
+        .child(top_chrome)
         .child(main_content)
         .child(divider(&theme, Orientation::Horizontal).w_full())
         .child(bottom_bar)
+        .children(tip_popups)
         .children(row_context_menu(app, cx, &theme))
         .children(settings_dialog(app, cx, &theme, dark, scale))
         .children(task_popup(
@@ -216,7 +307,7 @@ pub fn view(app: &SkissaApp, cx: &mut Cx<SkissaApp>) -> El {
     if app.drop_hovered {
         root = root.child(foreground_drop_overlay(&theme));
     }
-    root
+    track_window_activation::<SkissaApp>(root)
 }
 
 fn build_empty_drop_canvas(app: &SkissaApp, theme: &Theme, dark: bool, scale: f32) -> El {
@@ -280,7 +371,7 @@ fn build_inspector_pane(app: &SkissaApp, t: &Theme, dark: bool, scale: f32) -> E
         t,
         "preview_mode",
         &[
-            ("side", "Side by Side"),
+            ("side", "Split"),
             ("opt", "Optimized"),
             ("orig", "Original"),
         ],
