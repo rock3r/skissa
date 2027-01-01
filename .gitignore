@@ -2,6 +2,8 @@
 engine/skissa_png
 engine/skissa_png.wasm
 svg-wasm/target/
+svg-wasm/Cargo.lock
+desktop/target/
 .blood/
 .wrangler/
 .impeccable/

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "skissa",
+  "displayName": "Skissa",
+  "version": "0.1.0",
+  "description": "Optimize and transcode PNG, APNG, GIF, JPEG, WebP, SVG, and Android Vector Drawable (AVD) assets locally with the Skissa CLI.",
+  "author": {
+    "name": "Sebastiano Poggi",
+    "url": "https://github.com/rock3r"
+  },
+  "homepage": "https://skissa.sebastiano.dev",
+  "repository": "https://github.com/rock3r/skissa",
+  "license": "Apache-2.0",
+  "keywords": ["images", "compression", "png", "apng", "webp", "svg", "avd", "cli"],
+  "skills": "./skills/"
+}

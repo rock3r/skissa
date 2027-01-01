@@ -1,0 +1,24 @@
+[package]
+name = "skissa"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "skissa"
+path = "src/main.rs"
+
+[dependencies]
+ruwel = { package = "rune-intui", path = "../../ruwel/rune-intui" }
+ruwel-app = { path = "../../ruwel/rune-intui/app" }
+ruwel-app-core = { path = "../../ruwel/rune-intui/app-core", features = ["tasks"] }
+rune = { git = "https://github.com/rock3r/rune.git", rev = "9dc202d425b575f6ed41d3f3b40a8f422d2d7a0a", features = ["native-file-dialog"] }
+rune-svg-anim = { package = "rune-svg", git = "https://github.com/anomalyco/rune.git", rev = "b3d6ff1e12877e8ead4fe001068cc41b9a6544c7", features = ["animated"] }
+
+[dev-dependencies]
+ruwel-test = { path = "../../ruwel/rune-intui/test" }
+
+[patch."https://github.com/rock3r/rune.git"]
+rune = { path = "../../ruwel/vendor/rune/crates/rune" }

@@ -1,0 +1,9 @@
+# Every machine builds Ruwel with this exact Rust. Clippy runs with -D warnings in the quality
+# gate, and new Rust versions add lints, so an unpinned toolchain can fail the gate on one machine
+# and pass on another. rustup downloads this version the first time you build here.
+# To move to a newer Rust: change the version, fix any new Clippy warnings, and run the full gate.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt", "rust-src"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

@@ -1,0 +1,20 @@
+{
+  "name": "skissa",
+  "interface": {
+    "displayName": "Skissa"
+  },
+  "plugins": [
+    {
+      "name": "skissa",
+      "source": {
+        "source": "url",
+        "url": "rock3r/skissa"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

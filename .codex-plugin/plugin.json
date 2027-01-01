@@ -1,0 +1,28 @@
+{
+  "name": "skissa",
+  "version": "0.1.0",
+  "description": "Optimize and transcode PNG, APNG, GIF, JPEG, WebP, SVG, and Android Vector Drawable (AVD) assets locally with the Skissa CLI.",
+  "author": {
+    "name": "Sebastiano Poggi",
+    "url": "https://github.com/rock3r"
+  },
+  "homepage": "https://skissa.sebastiano.dev",
+  "repository": "https://github.com/rock3r/skissa",
+  "license": "Apache-2.0",
+  "keywords": ["images", "compression", "png", "apng", "webp", "svg", "avd", "cli"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Skissa",
+    "shortDescription": "Optimize & transcode images, animations, SVGs, and Android Vector Drawables",
+    "longDescription": "Agent skill for driving the local Skissa CLI to losslessly or perceptually optimize PNG, APNG, GIF, JPEG, WebP, SVG, and AVD assets, strip privacy metadata, and transcode between formats safely.",
+    "developerName": "Sebastiano Poggi",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://skissa.sebastiano.dev",
+    "defaultPrompt": [
+      "Optimize all PNG and SVG assets in assets/ losslessly and report byte savings.",
+      "Convert icons/*.svg to Android Vector Drawables in res/drawable/.",
+      "Measure potential WebP and UI-Smart savings across public/images/ without modifying files."
+    ]
+  }
+}

@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  scripts-and-skill:
+    name: Validate scripts, workflows & agent skill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          for s in .github/scripts/*.sh scripts/*.sh; do
+            bash -n "$s"
+          done
+
+      - name: Test version derivation & release notes
+        run: |
+          [[ "$(.github/scripts/derive-release-version.sh v0.1.0)" == "0.1.0" ]]
+          [[ "$(.github/scripts/derive-release-version.sh v0.1.0-rc.1)" == "0.1.0-rc.1" ]]
+          scripts/release-notes.sh 0.1.0 >/dev/null
+
+      - name: Validate plugin manifests & SKILL.md frontmatter
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          for p in [
+              ".claude-plugin/plugin.json",
+              ".claude-plugin/marketplace.json",
+              ".codex-plugin/plugin.json",
+              ".agents/plugins/marketplace.json",
+          ]:
+              json.loads(pathlib.Path(p).read_text())
+          skill = pathlib.Path("skills/skissa/SKILL.md").read_text()
+          m = re.match(r"^---\n(.*?)\n---\n", skill, re.S)
+          assert m, "SKILL.md missing YAML frontmatter"
+          assert "name: skissa" in m.group(1)
+          assert "description:" in m.group(1)
+          print("Plugin manifests and SKILL.md validated.")
+          PY
+
+  blood-engine:
+    name: Pure-Blood engine tests
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.28"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run Blood unit tests
+        working-directory: engine
+        run: blood test
