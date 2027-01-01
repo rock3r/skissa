@@ -23,7 +23,7 @@
   </svg>
   <header>
     <h1><img src="./mark.svg" alt="" width="54" height="49">Skissa</h1>
-    <span class="privacy"><svg class="icon" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5z"/><path d="m8.5 11 2.5 2.5 4.5-5"/></svg>100% local<span> • No uploads</span></span>
+    <span class="privacy"><svg class="icon" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5z"/><path d="m8.5 11 2.5 2.5 4.5-5"/></svg>No uploads<span> · Runs in your browser</span></span>
     <button id="helpBtn" class="round" aria-label="How Skissa works" title="How Skissa works" popovertarget="help">
       <svg class="icon" viewBox="0 0 24 24"><path d="M7 8a5 5 0 1 1 8 4c-2 1.4-3 1.7-3 4m0 4h.02"/></svg>
     </button>
@@ -34,12 +34,13 @@
   </header>
   <aside id="help" popover>
     <button class="plain round" aria-label="Close help" popovertarget="help" popovertargetaction="hide"><svg class="icon"><use href="#close"/></svg></button>
-    <h2>How Skissa works</h2>
-    <p>Drop files or folders, paste an image, or pick a sample. Skissa compresses everything in your browser. Your images never leave your device.</p>
-    <p>Changing a setting squeezes the whole queue again from the originals. Keep the same format and your files won’t get bigger. You can also convert between PNG/APNG, GIF, WebP, JPEG, SVG, and Android Vector Drawables (AVD XML) right in your browser.</p>
-    <p>Drag the divider or use the arrow keys to compare. Hold Space to see the original. When zoomed in, drag the image to pan.</p>
-    <p>Skissa means “squeeze” in Veneto. It’s short for <b>S</b>quish <b>K</b>ilobytes <b>I</b>n <b>S</b>tills, <b>S</b>prites &amp; <b>A</b>nimations.</p>
-    <span id="engineStatus">Starting local engine…</span>
+    <h2>Meet the press</h2>
+    <p>Pick images, drop a folder or paste from your clipboard. Skissa works in this tab. Nothing gets uploaded.</p>
+    <p><b>Settings apply to every image.</b> Change a setting and Skissa starts again from the originals. Choose Same to keep the format. If the result would be bigger, you get the original back, metadata and all.</p>
+    <p><b>Keeping metadata?</b> Color keeps profiles. Camera keeps shot details and dates. GPS keeps coordinates. Other can include comments and location in XMP or IPTC. Support varies by format.</p>
+    <p><b>Check the details.</b> Slide the handle or use the arrow keys. Zoom in and drag to pan. Hold the eye button or Space for the original.</p>
+    <p>In Veneto, “skissa” means “squeeze”. Here it’s also short for <b>S</b>quish <b>K</b>ilobytes <b>I</b>n <b>S</b>tills, <b>S</b>prites &amp; <b>A</b>nimations.</p>
+    <span id="engineStatus">Warming up the press…</span>
   </aside>
   <input id="fileInput" hidden type="file" accept=".png,.apng,.gif,.jpg,.jpeg,.webp,.svg,.xml,image/png,image/apng,image/gif,image/jpeg,image/webp,image/svg+xml,application/xml,text/xml" multiple>
   <main>
@@ -65,6 +66,10 @@
             <circle cx="30" cy="153" r="6" fill="#f983ca"/><circle cx="355" cy="59" r="6" fill="#d5ff60"/>
             <path d="m123 22 7-12 13 7-7 12zM266 27l9-16 7 4-9 16z" fill="#ff98ba"/>
             <path d="m96 107-26-8m26 24-37 5m246-23 27-9m-26 26 33 4" fill="none" stroke="#fffdec" stroke-width="6"/>
+          </g>
+          <g class="sweat" fill="#72edcc" stroke-width="3">
+            <path d="M91 96Q57 68 56 85T91 96Z"/>
+            <path d="M311 105Q338 73 344 89T311 105Z"/>
           </g>
           <ellipse cx="200" cy="204" rx="126" ry="11" fill="#321593" stroke="none"/>
           <g transform="rotate(-4 200 112)">
@@ -93,11 +98,11 @@
             </g>
           </g>
         </svg>
-        <h2>Drop images here</h2>
+        <h2><span>Drop images here</span><span>Give it a squeeze!</span></h2>
         <p>PNG, APNG, GIF, JPEG, WebP, SVG &amp; Android AVD</p>
         <div class="pick">
           <button id="chooseFilesBtn" class="button primary" aria-controls="fileInput">
-            <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg>Choose files
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg>Choose images
           </button>
           <span>or paste <kbd id="modifier">Ctrl</kbd><kbd>V</kbd></span>
         </div>
@@ -114,14 +119,14 @@
             <svg class="icon" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5"/></svg>
           </div>
           <span id="before"></span><span id="after"></span>
-          <div id="working" hidden><strong id="workingText"></strong><span id="runtime"></span></div>
+          <div id="working" hidden><strong id="workingText" role="status"></strong><span id="runtime"></span></div>
         </div>
         <div class="tools">
           <div role="group" aria-label="Zoom level" class="zoom">
             <button data-zoom="fit" aria-pressed="true">Fit</button><button data-zoom="1" aria-pressed="false">100%</button><button data-zoom="2" aria-pressed="false">200%</button>
           </div>
           <button id="peek" title="Hold to see original (Space)" aria-label="Hold to see original" aria-keyshortcuts="Space">
-            <svg class="icon" viewBox="0 0 24 24"><path d="M1.5 12q10.5-16 21 0-10.5 16-21 0Z"/><circle cx="12" cy="12" r="3"/></svg><span>Hold to peek</span>
+            <svg class="icon" viewBox="0 0 24 24"><path d="M1.5 12q10.5-16 21 0-10.5 16-21 0Z"/><circle cx="12" cy="12" r="3"/></svg><span>Hold for original</span>
           </button>
           <div class="swatches" role="group" aria-label="Canvas background">
             <button data-backdrop="checker" title="Checker" aria-label="Checker" aria-pressed="true"></button>
@@ -135,7 +140,7 @@
     <form id="settings" aria-label="Compression settings">
       <div class="settings-title">
         <svg class="icon" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
-        <h2>Press settings</h2>
+        <h2>Batch settings</h2>
         <button type="reset" class="plain round" title="Reset settings" aria-label="Reset settings"><svg class="icon"><use href="#again"/></svg></button>
       </div>
       <fieldset>
@@ -148,7 +153,7 @@
         <p id="modeHelp"></p>
       </fieldset>
       <fieldset>
-        <legend>Effort</legend>
+        <legend>Compression effort</legend>
         <div class="segments">
           <label><input type="radio" name="effort" value="0" checked>Fast</label>
           <label><input type="radio" name="effort" value="1">Balanced</label>
@@ -156,7 +161,7 @@
         </div>
       </fieldset>
       <fieldset>
-        <legend>Output</legend>
+        <legend>Output format</legend>
         <div class="segments segments-out">
           <label><input type="radio" name="outFmt" value="0" checked>Same</label>
           <label><input type="radio" name="outFmt" value="1">PNG</label>
@@ -168,35 +173,35 @@
         </div>
       </fieldset>
       <fieldset class="meta-group">
-        <legend>Keep metadata</legend>
+        <legend>Metadata to keep</legend>
         <div class="meta-checks" role="group" aria-label="Metadata to preserve">
-          <label title="ICC, sRGB, gAMA and cHRM color profiles"><input type="checkbox" name="metaColor" value="1" checked>Color</label>
-          <label title="EXIF camera settings (make, model, lens, ISO, exposure, date) without GPS"><input type="checkbox" name="metaCamera" value="2">Camera</label>
-          <label title="EXIF GPS location coordinates only (scrubs camera info unless Camera is also checked)"><input type="checkbox" name="metaGps" value="4">GPS</label>
-          <label title="XMP, IPTC, comments, PNG text chunks and SVG metadata"><input type="checkbox" name="metaOther" value="8">Other</label>
+          <label title="Keep color profiles and gamma (ICC, sRGB, gAMA, cHRM)"><input type="checkbox" name="metaColor" value="1" checked>Color</label>
+          <label title="Keep EXIF shot details and dates, without GPS"><input type="checkbox" name="metaCamera" value="2">Camera</label>
+          <label title="Keep EXIF location coordinates, even with Camera off"><input type="checkbox" name="metaGps" value="4">GPS</label>
+          <label title="Keep XMP, IPTC, comments, PNG text and SVG metadata. These can include location."><input type="checkbox" name="metaOther" value="8">Other</label>
         </div>
       </fieldset>
     </form>
     <section id="queue" hidden aria-label="Squeeze queue">
       <div class="queue-head">
         <h2>Queue <span id="count"></span></h2>
-        <button id="add"><svg class="icon"><use href="#plus"/></svg>Add files</button>
+        <button id="add"><svg class="icon"><use href="#plus"/></svg>Add more</button>
         <span id="total" role="status"></span>
-        <button id="rerun" class="plain round" title="Squeeze again" aria-label="Squeeze again"><svg class="icon"><use href="#again"/></svg></button>
-        <button id="clear">Clear</button>
+        <button id="rerun" class="plain round" title="Run the batch again" aria-label="Run the batch again"><svg class="icon"><use href="#again"/></svg></button>
+        <button id="clear" title="Clear the queue">Clear</button>
         <button id="zip" class="button primary"><svg class="icon"><use href="#down"/></svg>Download ZIP</button>
       </div>
       <ul id="rows"></ul>
     </section>
     <section class="samples" aria-label="Sample images">
-      <h2>Try a sample<svg viewBox="0 0 58 34" class="icon"><path d="M3 6q18 33 50 6m-15-1 16-1-3 16"/></svg></h2>
+      <h2>Test the press<svg viewBox="0 0 58 34" class="icon"><path d="M3 6q18 33 50 6m-15-1 16-1-3 16"/></svg></h2>
       <button><img src="./samples/ui-menus-dark.png" draggable="false" alt=""><span>Retina UI<small>PNG · 106 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/anim-patches.apng" draggable="false" alt=""><span>Motion<small>APNG · 30 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/pixel-font.gif" draggable="false" alt=""><span>Pixel font<small>GIF · 180 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
       <button><img src="./samples/anim-press.svg" draggable="false" alt=""><span>Anim SVG<small>SVG · 1 KB</small></span><svg class="icon"><use href="#plus"/></svg></button>
     </section>
   </main>
-  <footer><span>Skissa means “squeeze” in Veneto.</span><span>Powered by Blood WebAssembly</span></footer>
+  <footer><span>“Skissa” is Venetian for “squeeze”.</span><span>Built with Blood WebAssembly &amp; rune-svg</span></footer>
   <template id="row">
     <li>
       <button class="select">
@@ -207,7 +212,7 @@
       <button class="plain round remove" title="Remove"><svg class="icon"><use href="#close"/></svg></button>
     </li>
   </template>
-  <div id="drag" hidden>Release to squeeze!</div>
+  <div id="drag" hidden>Drop to squeeze!</div>
   <div id="toast" role="status"></div>
 </body>
 </html>

@@ -108,14 +108,14 @@ function pump() {
       slot.worker.terminate();
       workers.splice(workers.indexOf(slot), 1);
       if (items.has(item) && item.jobId === slot.job.id) {
-        fail(item, 'Timed out after 60 s. Try Fast effort or a smaller file.');
+        fail(item, 'This took over a minute. Try Fast or a smaller image.');
       }
       startWorker();
     }, WORKER_TIMEOUT_MS);
     slot.job = { item, id: item.jobId, timer };
     item.status = 'Squeezing…';
     updateRow(item);
-    if (item === selected) $('workingText').textContent = item.status;
+    if (item === selected) startPress();
     slot.worker.postMessage({ type: 'optimize', jobId: item.jobId, wasmUrl, svgWasmUrl, buffer, ...options() }, [buffer]);
   }
 }
@@ -128,7 +128,7 @@ function startWorker() {
     if (data.type === 'init-error') return failed();
     if (data.type === 'ready') {
       slot.ready = true;
-      $('engineStatus').textContent = `Blood WASM · 492 KB gzipped (+ lazy rune-svg) · ${workers.filter(s => s.ready).length} local workers`;
+      $('engineStatus').textContent = `Press ready · Running on this device`;
     } else if (slot.job?.id === data.jobId) {
       const { item, timer } = slot.job;
       clearTimeout(timer);
@@ -143,13 +143,13 @@ function startWorker() {
     slot.ready = false;
     slot.failed = true;
     if (slot.job && items.has(slot.job.item) && slot.job.item.jobId === slot.job.id) {
-      fail(slot.job.item, 'Worker stopped. Try squeezing again.');
+      fail(slot.job.item, 'The press stopped. Run the batch again.');
     }
     slot.job = null;
     if (workers.every(s => s.failed)) {
-      $('engineStatus').textContent = 'Local engine unavailable';
-      notify('Could not start Skissa. Reload to try again.');
-      pending.splice(0).forEach(item => fail(item, 'Engine unavailable. Reload to retry.'));
+      $('engineStatus').textContent = 'The press couldn’t start';
+      notify('Skissa couldn’t start. Reload this tab.');
+      pending.splice(0).forEach(item => fail(item, 'The press didn’t start. Reload this tab.'));
     }
     pump();
   }
@@ -162,8 +162,8 @@ function enqueue(item) {
   if (item.url) URL.revokeObjectURL(item.url);
   if (item.previewOutUrl) URL.revokeObjectURL(item.previewOutUrl);
   item.url = item.previewOutUrl = item.output = item.error = null;
-  if (!workers.some(s => !s.failed)) return fail(item, 'Engine unavailable. Reload to retry.');
-  item.status = 'Queued';
+  if (!workers.some(s => !s.failed)) return fail(item, 'The press didn’t start. Reload this tab.');
+  item.status = 'Waiting…';
   pending.push(item);
   updateRow(item);
 }
@@ -182,9 +182,9 @@ function cancelObsolete() {
 }
 function rerun() {
   $('modeHelp').textContent = [
-    'Keeps every pixel exactly as it is.',
-    'Protects flat colors in screenshots and UI.',
-    'Trades some color detail for smaller files.',
+    'Keep every pixel in lossless formats.',
+    'Keep flat colors crisp in screenshots.',
+    'Trim color detail for a smaller file.',
   ][options().autoIndex];
   pending.length = 0;
   items.forEach(enqueue);
@@ -210,11 +210,11 @@ function fail(item, message) {
 
 function finish(item, data) {
   if (data.type === 'error') {
-    return fail(item, data.error.includes('memory') ? 'Not enough memory. Try a smaller image.' : 'Could not process this image. Check the original or try Same output.');
+    return fail(item, data.error.includes('memory') ? 'Out of memory. Try a smaller image.' : 'Skissa couldn’t squeeze this image. Check the file or set Output format to Same.');
   }
   const result = new Uint8Array(data.buffer);
   item.target = format(result);
-  if (!item.target) return fail(item, 'Invalid output. Try another format.');
+  if (!item.target) return fail(item, 'Skissa couldn’t read the result. Try another format.');
   item.output = item.target === item.fmt && result.length > item.bytes.length ? item.bytes : result;
   item.url = imageUrl(item.output, item.target);
   if (data.origPreviewSvg && !item.origPreviewBytes) {
@@ -248,6 +248,7 @@ async function intake(readFiles) {
   updateTotals();
   let first = true;
   let skipped = 0;
+  let limit = false;
   try {
     const files = await readFiles();
     for (const file of files) {
@@ -260,10 +261,12 @@ async function intake(readFiles) {
         continue;
       }
       if (file.size > MAX_FILE_BYTES) {
+        limit = true;
         skipped++;
         continue;
       }
       if (items.size >= MAX_BATCH_FILES) {
+        limit = true;
         skipped++;
         continue;
       }
@@ -287,10 +290,11 @@ async function intake(readFiles) {
       pump();
     }
     if (token === session && (skipped || !files.length)) {
-      notify(`${skipped ? `Skipped ${skipped} unreadable or unsupported file${skipped === 1 ? '' : 's'}. ` : ''}Choose PNG, APNG, GIF, JPEG, WebP, SVG, or AVD XML files.`);
+      const reason = limit ? 'Use up to 500 images, 64 MB each.' : 'Choose PNG, APNG, GIF, JPEG, WebP, SVG or Android AVD XML.';
+      notify(`${skipped ? `Skipped ${skipped} file${skipped === 1 ? '' : 's'}.` : 'No images found.'} ${reason}`);
     }
   } catch {
-    notify('Could not read the files. Try choosing them directly.');
+    notify('Skissa couldn’t open those files. Try the file picker.');
   } finally {
     if (token === session) { loading--; updateTotals(); }
   }
@@ -358,8 +362,22 @@ $('fileInput').onchange = e => {
 };
 if (/Mac|iPhone|iPad/.test(navigator.platform)) $('modifier').textContent = 'Cmd';
 for (const button of document.querySelectorAll('.samples button')) {
+  const sample = button.querySelector('img');
+  // Only the shelf gets stills. Opening a sample always uses its original bytes.
+  const freeze = () => {
+    if (!reduced.matches || !sample.naturalWidth || sample.nextElementSibling.matches('canvas')) return;
+    const still = document.createElement('canvas');
+    still.setAttribute('aria-hidden', 'true');
+    still.width = 240;
+    still.height = Math.round(240 * sample.naturalHeight / sample.naturalWidth);
+    still.getContext('2d').drawImage(sample, 0, 0, still.width, still.height);
+    sample.after(still);
+  };
+  sample.addEventListener('load', freeze);
+  reduced.addEventListener('change', freeze);
+  freeze();
   button.onclick = () => intake(async () => {
-    const url = button.querySelector('img').src;
+    const url = sample.src;
     const response = await fetch(url);
     if (!response.ok) throw new Error('Sample unavailable');
     return [new File([await response.blob()], url.split('/').pop())];
@@ -395,7 +413,7 @@ function delta(node, item) {
   const saved = item.bytes.length - item.output.length;
   node.dataset.trend = saved < 0 ? 'grew' : saved ? 'saved' : 'same';
   node.textContent = saved ? `${saved > 0 ? '−' : '+'}${(100 * Math.abs(saved) / item.bytes.length).toFixed(1)}%` : '0%';
-  node.title = saved === 0 ? 'Already optimized' : `${size(Math.abs(saved))} ${saved < 0 ? 'larger' : 'saved'}`;
+  node.title = saved === 0 ? 'Same file size' : `${size(Math.abs(saved))} ${saved < 0 ? 'larger' : 'saved'}`;
 }
 function conversion(item) {
   return item.output && item.fmt !== item.target ? `${item.fmt} → ${item.target}` : item.fmt;
@@ -428,16 +446,16 @@ function updateTotals() {
   $('count').textContent = items.size;
   $('zip').disabled = !done || busy;
   $('zip').title = `Download ${done} successful result${done === 1 ? '' : 's'}`;
-  const change = before === after ? 'No change' : `${size(Math.abs(before - after))} ${before > after ? 'saved' : 'larger'}`;
-  const total = busy ? `${done} of ${items.size} ready` : done ? `${size(before)} → ${size(after)} · ${change}` : 'No results';
+  const change = before === after ? 'Same size' : `${size(Math.abs(before - after))} ${before > after ? 'saved' : 'larger'}`;
+  const total = busy ? `${done} of ${items.size} ready` : done ? `${size(before)} → ${size(after)} · ${change}` : 'Nothing to download';
   $('total').textContent = errors ? `${total} · ${errors} failed` : total;
 }
 function select(item) {
+  stopPress();
   selected?.row.querySelector('.select').removeAttribute('aria-current');
   selected = item;
   updateTotals();
   if (!selected) {
-    stopPress();
     clearImages();
     $('dropZone').prepend(press);
     $('chooseFilesBtn').focus({ preventScroll: true });
@@ -480,24 +498,25 @@ function stopPress() {
   clearInterval(clock);
   clearTimeout(releaseTimer);
   clearTimeout(hideTimer);
-  working.classList.remove('squeezing');
+  if (working.classList.contains('released')) press.getAnimations({ subtree: true }).forEach(a => a.cancel());
+  working.classList.remove('squeezing', 'released');
   working.hidden = true;
 }
 function startPress() {
   stopPress();
+  $('eyes').style.transform = '';
   working.prepend(press);
   working.hidden = false;
   $('workingText').textContent = selected.error || selected.status;
   startTime = performance.now();
   $('runtime').textContent = '';
-  if (!selected.error) {
+  if (!selected.error && !pending.includes(selected)) {
     const bytes = size(selected.bytes.length);
     $('runtime').textContent = bytes;
     clock = setInterval(() => {
       const seconds = ((performance.now() - startTime) / 1000).toFixed(1);
       $('runtime').textContent = `${bytes} · ${seconds} s`;
     }, 100);
-    press.getBoundingClientRect();
     working.classList.add('squeezing');
   }
 }
@@ -525,12 +544,37 @@ function releasePress() {
   const saved = selected.bytes.length - selected.output.length;
   $('workingText').textContent = saved > 0 ? `${size(saved)} saved!` : 'Ready';
   $('runtime').textContent = `${size(selected.bytes.length)} → ${size(selected.output.length)}`;
-  if (saved > 0) celebrate();
+  if (saved > 0) {
+    celebrate();
+    // Roll the printed percentage, not the live text or its layout.
+    const badge = $('delta');
+    const roll = document.createElement('span');
+    roll.className = 'roll';
+    const reading = document.createElement('span');
+    reading.textContent = badge.firstChild.data;
+    reading.dataset.half = `−${(50 * saved / selected.bytes.length).toFixed(1)}%`;
+    roll.append(reading);
+    badge.firstChild.replaceWith(roll);
+  }
   releaseTimer = setTimeout(() => {
-    working.classList.remove('squeezing');
-    hideTimer = setTimeout(stopPress, 220);
-  }, Math.max(0, 150 - (performance.now() - startTime)));
+    // Freeze the current stroke before springing back, even mid-cycle.
+    const parts = [press.querySelector('.jaw'), press.querySelector('.squishy'), $('sparks')];
+    const poses = Array.from(parts, part => getComputedStyle(part).transform);
+    working.classList.replace('squeezing', 'released');
+    parts.forEach((part, i) => {
+      const overshoot = ['translateY(-7px)', 'scale(.94,1.08)', 'scale(1.13)'][i];
+      part.animate([{ transform: poses[i] }, { transform: overshoot, offset: .6 },
+        { transform: 'none' }], { duration: 280, easing: 'ease-out' });
+    });
+    hideTimer = setTimeout(stopPress, 320);
+  }, Math.max(0, 220 - (performance.now() - startTime)));
 }
+reduced.addEventListener('change', () => {
+  if (!reduced.matches) return;
+  if (selected?.output) stopPress();
+  $('eyes').style.transform = '';
+  $('delta').querySelectorAll('.burst').forEach(star => star.remove());
+});
 $('dropZone').addEventListener('pointermove', e => {
   if (reduced.matches || e.pointerType !== 'mouse') return;
   const rect = press.getBoundingClientRect();
@@ -552,16 +596,22 @@ let previewUrl;
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 function setSplit(value) {
   split = clamp(value, 0, 100);
-  $('original').style.clipPath = `inset(0 ${100 - split}% 0 0)`;
-  $('result').style.clipPath = `inset(0 0 0 ${split}%)`;
-  divider.style.transform = `translateX(${canvas.clientWidth * split / 100}px)`;
+  // Move two overflow windows across stationary proofs. The inner carrier
+  // cancels the window translation independently of zoom and pan.
+  const width = canvas.clientWidth;
+  const x = width * split / 100;
+  for (const [layer, offset] of [[$('original'), x - width], [$('result'), x]]) {
+    layer.style.transform = `translate3d(${offset}px,0,0)`;
+    if (layer.firstChild) layer.firstChild.style.transform = `translate3d(${-offset}px,0,0)`;
+  }
+  divider.style.transform = `translate3d(${x}px,0,0)`;
   divider.setAttribute('aria-valuenow', Math.round(split));
   divider.setAttribute('aria-valuetext', `${Math.round(split)}% original`);
 }
 function placeImages() {
-  if (!selected?.width) return;
-  const width = selected.width * Number(zoom);
-  const height = selected.height * Number(zoom);
+  if (!selected?.width && zoom !== 'fit') return;
+  const width = (selected?.width || 0) * (Number(zoom) || 0);
+  const height = (selected?.height || 0) * (Number(zoom) || 0);
   const maxX = Math.max(0, (width - canvas.clientWidth) / 2);
   const maxY = Math.max(0, (height - canvas.clientHeight) / 2);
   panX = clamp(panX, -maxX, maxX);
@@ -605,6 +655,7 @@ function updateMeta() {
 }
 function inspect() {
   const it = selected;
+  canvas.classList.remove('tracking');
   drag = null;
   peek(false);
   clearImages();
@@ -616,7 +667,7 @@ function inspect() {
   $('before').textContent = `Original · ${size(it.bytes.length)}`;
   if (!it.output) return startPress();
   delta($('delta'), it);
-  $('after').textContent = `Squeezed · ${size(it.output.length)}`;
+  $('after').textContent = `Result · ${size(it.output.length)}`;
   // Fresh object URLs start both animations together; use SVG preview bytes for Android AVDs.
   previewUrl = it.origPreviewBytes ? imageUrl(it.origPreviewBytes, 'SVG') : imageUrl(it.bytes, it.fmt);
   const resultSrc = it.previewOutUrl || it.url;
@@ -624,9 +675,11 @@ function inspect() {
     const img = new Image();
     img.alt = layer === 'original' ? it.name : it.outputName;
     img.draggable = false;
-    img.onerror = () => { img.remove(); notify('Preview unavailable in this browser.'); };
+    img.onerror = () => { img.remove(); notify('This browser can’t show the preview. You can still download the file.'); };
     img.src = src;
-    $(layer).append(img);
+    const carrier = document.createElement('div');
+    carrier.append(img);
+    $(layer).append(carrier);
   }
   placeImages();
   setSplit(split);
@@ -641,7 +694,7 @@ function track(e) {
     placeImages();
   } else {
     const rect = canvas.getBoundingClientRect();
-    setSplit((e.clientX - rect.left) / rect.width * 100);
+    setSplit((e.clientX - rect.left - drag.offset) / rect.width * 100);
   }
 }
 canvas.onpointerdown = e => {
@@ -649,7 +702,9 @@ canvas.onpointerdown = e => {
   stopPress();
   divider.focus({ preventScroll: true });
   canvas.setPointerCapture(e.pointerId);
-  drag = { id: e.pointerId, pan: zoom !== 'fit' && !divider.contains(e.target), x: e.clientX, y: e.clientY, panX, panY, split };
+  const offset = divider.contains(e.target) ? e.clientX - canvas.getBoundingClientRect().left - canvas.clientWidth * split / 100 : 0;
+  canvas.classList.add('tracking');
+  drag = { offset, id: e.pointerId, pan: zoom !== 'fit' && !divider.contains(e.target), x: e.clientX, y: e.clientY, panX, panY, split };
   track(e);
 };
 canvas.onpointermove = track;
@@ -660,6 +715,7 @@ canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = e =>
     ({ panX, panY } = drag);
     placeImages();
   }
+  canvas.classList.remove('tracking');
   drag = null;
 };
 function peek(on) {
@@ -695,7 +751,7 @@ window.addEventListener('keydown', e => {
   e.preventDefault();
 });
 window.addEventListener('keyup', e => { if (e.code === 'Space') peek(false); });
-window.addEventListener('blur', () => { peek(false); drag = null; });
+window.addEventListener('blur', () => { peek(false); canvas.classList.remove('tracking'); drag = null; });
 
 function download(url, name) {
   const link = document.createElement('a');
@@ -719,13 +775,13 @@ $('zip').onclick = () => {
     entries.push({ name, bytes: item.output });
   }
   if (entries.length > 65535 || entries.reduce((sum, entry) => sum + entry.bytes.length + 76 + 8 * entry.name.length, 22) >= 2 ** 32) {
-    return notify('Too large for one ZIP. Download smaller batches.');
+    return notify('These files won’t fit in one ZIP. Download in smaller batches.');
   }
   try {
     const url = URL.createObjectURL(buildZip(entries));
     download(url, `skissa-${entries.length}.zip`);
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-  } catch { notify('Could not build the ZIP. Try a smaller batch.'); }
+  } catch { notify('Skissa couldn’t pack the ZIP. Try fewer files.'); }
 };
 $('themeBtn').onclick = () => window.__skissaTheme?.toggle();
 
