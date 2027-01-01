@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "skissa",
+  "description": "Optimize and transcode still, animated, and vector assets locally with Skissa.",
+  "owner": {
+    "name": "Sebastiano Poggi",
+    "url": "https://github.com/rock3r"
+  },
+  "plugins": [
+    {
+      "name": "skissa",
+      "description": "Optimize and transcode PNG, APNG, GIF, JPEG, WebP, SVG, and Android Vector Drawable (AVD) assets locally with the Skissa CLI.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

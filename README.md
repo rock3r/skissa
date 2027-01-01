@@ -1,38 +1,115 @@
-# Skissa
+<p align="center">
+  <img src="docs/images/app-icon.png" width="128" height="128" alt="Skissa app icon">
+</p>
 
-**Squish Kilobytes In Stills, Sprites & Animations.** *(Veneto for "squeeze".)*
+<h1 align="center">Skissa</h1>
 
-Skissa is an experimental, cross-platform **PNG, 16-bit PNG, APNG, and Animated GIF** optimizer written in [Blood](https://github.com/anomalyco/blood), compiling cleanly to both a multi-core native CLI and a **zero-import 267 KB gzipped WebAssembly** browser workbench.
+<p align="center">
+  <strong>Squish Kilobytes In Stills, Sprites &amp; Animations.</strong> <em>(Veneto for "squeeze".)</em><br>
+  Multi-core native desktop app, CLI, and zero-upload WebAssembly workbench powered by a Pure-<a href="https://blood-lang.org">Blood</a> compression engine.
+</p>
+
+<p align="center">
+  <a href="https://skissa.sebastiano.dev">Web Workbench</a> ·
+  <a href="docs/USER_GUIDE.md">User Guide</a> ·
+  <a href="https://github.com/rock3r/skissa/releases">Releases</a> ·
+  <a href="docs/RELEASING.md">Releasing</a>
+</p>
+
+---
+
+<p align="center">
+  <img src="docs/images/desktop-table-dark.png" width="720" alt="Skissa desktop queue table in Dark mode">
+</p>
+
+<table>
+  <tr>
+    <td><img src="docs/images/desktop-empty-dark.png" alt="Skissa empty drop canvas"></td>
+    <td><img src="docs/images/desktop-context-menu-dark.png" alt="Right-click transcode from original context menu"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/desktop-settings-light.png" alt="Skissa Settings dialog"></td>
+    <td><img src="docs/images/desktop-inspector-dark.png" alt="Side-by-side Preview Inspector"></td>
+  </tr>
+</table>
 
 ---
 
 ## Highlights
 
-- **Lossless PNG & 16-bit PNG (`engine/`):**
-  - Full color-type & bit-depth reductions (`1/2/4/8bpp` indexed & grayscale, `RGB + 6-byte tRNS`, `Gray + 2-byte tRNS`, true `16-bit` preservation, dirty-alpha zeroing & neighbor fill).
-  - **Spatial Adjacency Palette Sorting** (2D pixel-co-occurrence TSP + 2-opt) so PNG row filters see tiny deltas on indexed images.
-  - **11 scanline filter strategies** (`None..Paeth`, `MinSum`, `Entropy`, `Bigrams`, `BigEnt`, `LzCost`, and `BruteDeflate`).
-  - Pure-Blood **Zopfli-inspired optimal-parsing DEFLATE** (`engine/deflate_opt.blood`): exact Package-Merge length-limited Huffman, period-1 & period-3 RGB run-length hash chains, PNG-stride-aware LZ77 probes, dynamic multi-block splitting, and `OptimizeHuffmanForRle`.
-  - **Same-format never-grow rule:** compares against metadata-stripped original `IDAT` and never writes an output larger than the input.
-- **Perceptually-Gated UI Auto-Index (`--auto-index`):**
-  - Detects flat UI fills and pins dominant brand/background colors verbatim.
-  - 4D Oklab + Alpha weighted variance-splitting + K-Means across `[256, 128, 64, 32, 16]` colors with selective, zero-flat-speckle dithering.
-  - Gated on **global Oklab RMSE + worst 8×8 local-patch ΔE + p99.9 ΔE** (alpha composited over both light and dark backgrounds), automatically falling back to lossless on continuous-tone photos and smooth gradients.
-- **Animated PNG (APNG) Inter-Frame Optimization (`engine/apng.blood`):**
-  - Exact rational frame deduplication, minimal dirty bounding boxes, 1-step lookahead `dispose_op` (`NONE` / `BACKGROUND` / `PREVIOUS`), filter-aware wildcard masking under `BLEND_OP_OVER`, global `RGB + tRNS` (3bpp delta masking), Cross-Frame Spatial Palette TSP, and zero-boil auto-indexing.
-- **Multi-Pass Animated GIF & GIF ↔ APNG (`engine/gif.blood`):**
-  - Frame deduplication, lookahead disposal with 1-bit alpha safety, Global + delta-scoped power-of-2 Local Color Tables, **Wildcard-Pixel ("don't-care") LZW** with deferred `CLEAR`, and lossless `GIF → APNG` / zero-boil `APNG → GIF` cross-conversion.
-- **Multi-Core Native + Zero-Import WASM:**
-  - Uses Blood's `std.tasks.PoolTasks` (scales automatically to available CPU cores natively; runs inline on `wasm32`).
-  - Ships a self-contained browser workbench in `web/` running `skissa_png.wasm` inside a parallel Web Worker pool with a 1:1 split-wipe comparison loupe, drag-and-drop folders, clipboard paste, and zero-dependency ZIP batch download.
+- **Calm Native Desktop App (`desktop/`):** Built with [Ruwel](https://github.com/rock3r/ruwel) (Int UI on Rune), linking the Pure-Blood engine directly in-process:
+  - **Sensible defaults, zero clutter:** Drop files onto the window for pixel-identical **Lossless + Balanced + Keep Color** optimization across all CPU cores.
+  - **Rich queue table:** Status icons & live spinners, format pills, before → after sizes, and high-contrast savings badges.
+  - **Safe in-place saves + `/tmp` backups:** Automatically replaces disk files atomically while backing up untouched originals in `/tmp/skissa-backups/` (opt-out in Settings) with one-click **Restore Original**.
+  - **Right-click Transcode from Original:** Transcode any item directly from its untouched original bytes (`PNG/APNG`, `WebP/Animated WebP`, `JPEG`, `GIF`, `SVG`, `Android Vector Drawable`) into a non-clobbering sibling file.
+  - **On-demand Preview Inspector & Settings:** Toggle side-by-side previews (including live animated APNG, GIF, Animated WebP, Animated SVG, and Android `<animated-vector>` playback) or open the 3-tab Settings dialog from the icon-only bottom bar.
+- **Unified CLI & On-Demand Agent Guide:** Run the exact same `skissa` binary headlessly with `--to`, `--mode`, `--effort`, `--keep`, `--dry-run`, `--json`, `/tmp` backups, closest-match error suggestions, and `skissa guide [topic]`.
+- **Portable Claude Code & Codex Plugin:** Ships `.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/`, and `skills/skissa/SKILL.md`.
+- **Pure-Blood Multi-Format Engine (`engine/`):**
+  - **PNG & 16-bit PNG:** Full color-type/bit-depth reductions, Spatial Adjacency Palette TSP, 11 scanline filter strategies, and Pure-Blood Zopfli-inspired optimal-parsing DEFLATE.
+  - **Perceptually-Gated UI Auto-Index (`--mode ui-smart`):** 4D Oklab + Alpha quantization gated on global RMSE, worst 8×8 patch ΔE, and p99.9 ΔE.
+  - **APNG, Animated GIF & Animated WebP:** Inter-frame dirty-rect optimization, lookahead disposal, wildcard masking, and cross-conversion (`GIF ↔ APNG ↔ Animated WebP`).
+  - **SVG & Android Vector Drawables (AVD):** Bidirectional `SVG ↔ AVD` conversion, path & hex/named color shortening, plus declarative animation rasterization via `rune-svg`.
+  - **4-Bit Independent Privacy Filter:** Separately toggle `Color`, `Camera`, `GPS`, and `Other` metadata — rebuilding JPEG `APP1 Exif` and PNG `eXIf` TIFF payloads from scratch so scrubbed tags never leak.
+- **Zero-Upload Web Workbench (`web/`):** Live at **[skissa.sebastiano.dev](https://skissa.sebastiano.dev)** — runs `skissa_png.wasm` + `skissa_svg.wasm` 100% locally in Web Workers.
+
+---
+
+## Install
+
+### Desktop App & CLI (GitHub Releases)
+
+Download the latest signed & notarized macOS build (`Skissa-<version>-macos-arm64.zip`) or Linux binary (`skissa-<version>-linux-x86_64.tar.gz`) from [GitHub Releases](https://github.com/rock3r/skissa/releases).
+
+On macOS, unzip `Skissa.app` into `/Applications`. To use the `skissa` CLI from your terminal:
+
+```sh
+sudo ln -sf /Applications/Skissa.app/Contents/MacOS/skissa /usr/local/bin/skissa
+skissa --version
+skissa guide
+```
+
+### Quick CLI Usage
+
+```sh
+# Lossless in-place optimization (keeps /tmp backup by default)
+skissa hero.png icons/
+
+# UI-smart perceptual indexing at max effort
+skissa --mode ui-smart --effort max screenshots/
+
+# Transcode from source to WebP or Android Vector Drawable
+skissa --to webp banner.png
+skissa --to avd ic_badge.svg -o res/drawable/ic_badge.xml
+
+# Measure savings as machine-readable JSON without modifying disk
+skissa --dry-run --json assets/
+```
+
+See the full **[User Guide](docs/USER_GUIDE.md)** for desktop workflows, settings, backups, metadata controls, and CLI reference.
+
+### Agent Plugin (Claude Code / Codex)
+
+```sh
+# Claude Code
+claude plugin marketplace add rock3r/skissa
+claude plugin install skissa@skissa
+```
+
+Codex and other compatible harnesses can install directly from `rock3r/skissa` (`.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json`, `skills/skissa/SKILL.md`).
 
 ---
 
 ## Repository Layout
 
 ```text
-engine/   Pure-Blood optimizer core, CLI (main.blood), and WASM ABI (wasm_api.blood)
-web/      Static browser workbench (HTML/CSS/JS + Web Workers + wrangler.jsonc)
+engine/          Pure-Blood compression engine, standalone CLI, and WASM ABI
+desktop/         Native Ruwel desktop app + unified `skissa` CLI + AppIcon.icon
+svg-wasm/        Companion Rust SVG/AVD animation rasterizer (`skissa_svg.wasm`)
+web/             Static browser workbench (`skissa.sebastiano.dev`)
+skills/skissa/   Portable agent skill (`SKILL.md`) + `.claude-plugin/` & `.codex-plugin/`
+scripts/         macOS app bundling, signing, notarization, and release verification
+docs/            User guide (`USER_GUIDE.md`), release runbook (`RELEASING.md`), screenshots
 ```
 
 ---
@@ -41,50 +118,24 @@ web/      Static browser workbench (HTML/CSS/JS + Web Workers + wrangler.jsonc)
 
 Measured on Linux x86-64 with `--strip --verify` (every lossless output verified pixel-exact + standard `zlib`/`ffmpeg` decode):
 
-- **289 canonical PNGs** *(all 24 Kodak photos, all 162 official PngSuite, 31 UI screenshots, 28 `oxipng` spec incl. 16-bit, 23 icons/alpha, 21 sprites/illustrations; 22.4 MB)*:
-  - Lossless total: **`20,034,981 B`** vs `oxipng -o max` **`20,104,678 B` (−0.35%, beating `oxipng` on 195/289 files)** and within **+0.33%** of `oxipng -o max -Z` (Zopfli).
-  - UI Auto-Index beat `pngquant 70-95` on **38/49** accepted images while keeping continuous-tone photos lossless.
-- **58 unseen Wikimedia Commons messy/glossy PNGs** *(Windows Vista/7 Aero, Compiz glass, KDE 5/6, Android 1080p, GIMP, LibreOffice, Blender 3D, Stable Diffusion UI, maps; 32.5 MB)*:
-  - Lossless within **+0.57%** of `oxipng -o max` (27/58 wins, **0** files larger than input).
-- **13 APNGs** *(W3C WPT conformance tests + real UI/sprite animations)*: **−29.2%** smaller lossless than `oxipng -o max -Z --strip safe`.
+- **289 canonical PNGs** *(Kodak, PngSuite, UI screenshots, `oxipng` 16-bit spec, icons/sprites; 22.4 MB)*: Lossless **`20,034,981 B`** vs `oxipng -o max` **`20,104,678 B`** (−0.35%, winning 195/289 files).
+- **13 APNGs**: **−29.2%** smaller lossless than `oxipng -o max -Z --strip safe`.
 - **14 real-world Animated GIFs**: **−20.3%** lossless GIF savings; **−39.2%** lossless `GIF → APNG`.
 
 ---
 
-## Usage
+## Building from Source
 
-### Build & test the Blood engine (native + WASM)
-
-Requires [Blood](https://blood-lang.org) (`0.0.28+`) and `clang` + `wasm-ld` (`lld`).
+Requires [Blood](https://blood-lang.org) (`0.0.28+`), Rust nightly (`desktop/rust-toolchain.toml`), and a sibling `rock3r/ruwel` checkout (`../ruwel` initialized with `./setup.sh`).
 
 ```sh
+# Engine & WebAssembly
 ./build-wasm.sh
-```
 
-Run the CLI:
-
-```sh
-# Lossless PNG / APNG / GIF optimization (with roundtrip verification)
-./engine/skissa_png input.png output.png --max --verify
-
-# UI-safe perceptually-gated auto-index
-./engine/skissa_png screenshot.png output.png --auto-index --max
-
-# Lossless GIF -> APNG (or APNG -> GIF) selected by output extension
-./engine/skissa_png anim.gif anim.apng --max
-./engine/skissa_png anim.apng anim.gif --max
-```
-
-### Run or deploy the Web Workbench
-
-`web/public/` is pure static files with `skissa_png.wasm` prebuilt:
-
-```sh
-# Local preview
-python3 -m http.server 8000 -d web/public
-
-# Deploy to Cloudflare Workers Static Assets
-cd web && npx wrangler@latest deploy
+# Desktop app & unified CLI
+cd desktop
+cargo test
+cargo run --release
 ```
 
 ---
