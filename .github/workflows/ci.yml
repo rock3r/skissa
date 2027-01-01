@@ -58,8 +58,8 @@ jobs:
       - name: Install Blood toolchain
         run: |
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          mkdir -p "$HOME/.blood"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Run Blood unit tests

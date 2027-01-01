@@ -34,9 +34,9 @@ jobs:
       - name: Install Blood toolchain & run engine tests
         run: |
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          mkdir -p "$HOME/.blood"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
-          "$HOME/.blood/bin/blood" test --manifest-path engine/package.lock || (cd engine && "$HOME/.blood/bin/blood" test)
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
+          (cd engine && "$HOME/.blood/bin/blood" test)
 
   macos-release-artifacts:
     name: Build signed & notarized macOS app
@@ -82,8 +82,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev pkg-config
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          mkdir -p "$HOME/.blood"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
+          mkdir -p "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/bin"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Initialize Ruwel vendor patches
